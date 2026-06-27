@@ -1,0 +1,553 @@
+import argparse
+import csv
+import json
+import math
+import sys
+from datetime import datetime
+from pathlib import Path
+
+import torch
+from torch.utils.data import DataLoader
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from model.data_processing import (
+    DEFAULT_SEED_VIG_ROOT,
+    SeedVIGFeatureSequenceDataset,
+    SyntheticSeedVIGSequenceDataset,
+)
+from model.flexible_network import ExtensibleHMSTENet
+from model.training_utils import apply_auxiliary_modality_dropout, multitask_loss
+
+
+def _move_to_device(value, device):
+    if torch.is_tensor(value):
+        return value.to(device)
+    if isinstance(value, dict):
+        return {key: _move_to_device(item, device) for key, item in value.items()}
+    return value
+
+
+def _make_run_dir(run_dir, data_mode):
+    if run_dir is None:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        run_dir = PROJECT_ROOT / "runs" / f"{data_mode}_{timestamp}"
+    run_dir = Path(run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    return run_dir
+
+
+def _write_epoch_logs(run_dir, row, write_header):
+    csv_path = run_dir / "metrics.csv"
+    jsonl_path = run_dir / "metrics.jsonl"
+    fieldnames = list(row.keys())
+    with csv_path.open("a", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        if write_header:
+            writer.writeheader()
+        writer.writerow(row)
+    with jsonl_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def _create_tensorboard_writer(run_dir, enabled):
+    if not enabled:
+        return None
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+    except ImportError as exc:
+        raise ImportError(
+            "TensorBoard logging requires `tensorboard`. Install it with "
+            "`python -m pip install tensorboard`."
+        ) from exc
+    return SummaryWriter(log_dir=str(run_dir))
+
+
+def _safe_divide(numerator, denominator):
+    if denominator == 0:
+        return 0.0
+    return numerator / denominator
+
+
+def _classification_metrics(predictions, targets, num_classes=3):
+    confusion = torch.zeros(num_classes, num_classes, dtype=torch.long)
+    for target, prediction in zip(targets.tolist(), predictions.tolist()):
+        confusion[int(target), int(prediction)] += 1
+
+    total = int(confusion.sum().item())
+    correct = int(torch.diag(confusion).sum().item())
+    accuracy = _safe_divide(correct, total)
+
+    recalls = []
+    f1_scores = []
+    for class_index in range(num_classes):
+        true_positive = int(confusion[class_index, class_index].item())
+        false_positive = int(confusion[:, class_index].sum().item()) - true_positive
+        false_negative = int(confusion[class_index, :].sum().item()) - true_positive
+        precision = _safe_divide(true_positive, true_positive + false_positive)
+        recall = _safe_divide(true_positive, true_positive + false_negative)
+        recalls.append(recall)
+        f1_scores.append(_safe_divide(2.0 * precision * recall, precision + recall))
+
+    return {
+        "accuracy": accuracy,
+        "macro_f1": sum(f1_scores) / num_classes,
+        "balanced_accuracy": sum(recalls) / num_classes,
+        "confusion_matrix": confusion.tolist(),
+    }
+
+
+def _regression_metrics(predictions, targets):
+    errors = predictions - targets
+    mae = torch.mean(torch.abs(errors)).item()
+    rmse = math.sqrt(torch.mean(errors * errors).item())
+
+    centered_predictions = predictions - predictions.mean()
+    centered_targets = targets - targets.mean()
+    denominator = torch.linalg.vector_norm(centered_predictions) * torch.linalg.vector_norm(centered_targets)
+    if denominator.item() == 0.0:
+        pearson = 0.0
+    else:
+        pearson = torch.sum(centered_predictions * centered_targets).item() / denominator.item()
+
+    return {
+        "mae": mae,
+        "rmse": rmse,
+        "pearson": pearson,
+    }
+
+
+def _evaluate(model, loader, device, max_batches=None):
+    was_training = model.training
+    model.eval()
+
+    totals = {"loss": 0.0, "classification": 0.0, "ordinal": 0.0, "regression": 0.0}
+    class_predictions = []
+    class_targets = []
+    perclos_predictions = []
+    perclos_targets = []
+    steps = 0
+
+    with torch.no_grad():
+        for batch in loader:
+            batch = _move_to_device(batch, device)
+            outputs = model(batch["modalities"], modality_mask=batch["modality_mask"])
+            loss, components = multitask_loss(outputs, batch["targets"])
+
+            totals["loss"] += float(loss.detach().cpu())
+            for name, value in components.items():
+                totals[name] += float(value.cpu())
+
+            class_predictions.append(outputs["class_logits"].argmax(dim=1).detach().cpu())
+            class_targets.append(batch["targets"]["class"].long().detach().cpu())
+
+            perclos_target = batch["targets"]["perclos"].float()
+            if perclos_target.ndim > 1:
+                perclos_target = perclos_target[:, -1]
+            perclos_predictions.append(outputs["perclos"].squeeze(-1).detach().cpu())
+            perclos_targets.append(perclos_target.detach().cpu())
+
+            steps += 1
+            if max_batches is not None and steps >= max_batches:
+                break
+
+    if was_training:
+        model.train()
+    if steps == 0:
+        raise RuntimeError("evaluation produced no batches")
+
+    averaged = {name: value / steps for name, value in totals.items()}
+    classification = _classification_metrics(
+        torch.cat(class_predictions),
+        torch.cat(class_targets),
+    )
+    regression = _regression_metrics(
+        torch.cat(perclos_predictions),
+        torch.cat(perclos_targets),
+    )
+
+    return {
+        "test_loss": averaged["loss"],
+        "test_classification": averaged["classification"],
+        "test_ordinal": averaged["ordinal"],
+        "test_regression": averaged["regression"],
+        "test_accuracy": classification["accuracy"],
+        "test_macro_f1": classification["macro_f1"],
+        "test_balanced_accuracy": classification["balanced_accuracy"],
+        "test_mae": regression["mae"],
+        "test_rmse": regression["rmse"],
+        "test_pearson": regression["pearson"],
+        "test_confusion_matrix": json.dumps(classification["confusion_matrix"]),
+        "test_steps": steps,
+    }
+
+
+def _run_training_loop(
+    dataset,
+    eval_dataset=None,
+    data_mode="synthetic",
+    epochs=1,
+    sequence_length=8,
+    batch_size=4,
+    embedding_dim=64,
+    attention_heads=4,
+    temporal_layers=1,
+    learning_rate=1e-3,
+    eog_dropout=0.2,
+    seed=0,
+    device="cpu",
+    max_batches=None,
+    eval_max_batches=None,
+    run_dir=None,
+    tensorboard=False,
+    early_stopping_patience=None,
+    early_stopping_min_delta=0.0,
+):
+    torch.manual_seed(seed)
+    device = torch.device(device)
+    run_dir = _make_run_dir(run_dir, data_mode)
+    writer = _create_tensorboard_writer(run_dir, tensorboard)
+
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+    eval_loader = None
+    if eval_dataset is not None:
+        eval_loader = DataLoader(eval_dataset, batch_size=batch_size, shuffle=False)
+    model = ExtensibleHMSTENet(
+        eeg_channels=21,
+        eeg_freq_bins=25,
+        eog_features=36,
+        sequence_length=sequence_length,
+        embedding_dim=embedding_dim,
+        temporal_layers=temporal_layers,
+        attention_heads=attention_heads,
+    ).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
+
+    total_steps = 0
+    best_loss = None
+    best_epoch = None
+    best_model_path = run_dir / "best_model.pt"
+    epochs_without_improvement = 0
+    stopped_early = False
+    last_metrics = None
+    model.train()
+    for epoch in range(epochs):
+        totals = {"loss": 0.0, "classification": 0.0, "ordinal": 0.0, "regression": 0.0}
+        epoch_steps = 0
+        for batch in loader:
+            batch = apply_auxiliary_modality_dropout(batch, drop_probability=eog_dropout)
+            batch = _move_to_device(batch, device)
+
+            outputs = model(batch["modalities"], modality_mask=batch["modality_mask"])
+            loss, components = multitask_loss(outputs, batch["targets"])
+
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+
+            totals["loss"] += float(loss.detach().cpu())
+            for name, value in components.items():
+                totals[name] += float(value.cpu())
+            epoch_steps += 1
+            total_steps += 1
+            if max_batches is not None and epoch_steps >= max_batches:
+                break
+
+        if epoch_steps == 0:
+            raise RuntimeError("training produced no batches")
+
+        epoch_metrics = {name: value / epoch_steps for name, value in totals.items()}
+        eval_metrics = {}
+        if eval_loader is not None:
+            eval_metrics = _evaluate(model, eval_loader, device, max_batches=eval_max_batches)
+
+        monitor_name = "test_loss" if eval_metrics else "loss"
+        monitor_loss = eval_metrics.get("test_loss", epoch_metrics["loss"])
+        if best_loss is None or monitor_loss < best_loss - early_stopping_min_delta:
+            best_loss = monitor_loss
+            best_epoch = epoch + 1
+            epochs_without_improvement = 0
+            improved = True
+        else:
+            epochs_without_improvement += 1
+            improved = False
+
+        if early_stopping_patience is not None and epochs_without_improvement > early_stopping_patience:
+            stopped_early = True
+
+        row = {
+            "epoch": epoch + 1,
+            "loss": epoch_metrics["loss"],
+            "classification": epoch_metrics["classification"],
+            "ordinal": epoch_metrics["ordinal"],
+            "regression": epoch_metrics["regression"],
+            "learning_rate": optimizer.param_groups[0]["lr"],
+            "steps": epoch_steps,
+            "best_loss": best_loss,
+            "improved": improved,
+            "stopped_early": stopped_early,
+        }
+        row.update(eval_metrics)
+        row["best_epoch"] = best_epoch
+        row["selection_metric"] = monitor_name
+        if improved:
+            torch.save(
+                {
+                    "epoch": best_epoch,
+                    "selection_metric": monitor_name,
+                    "monitor_loss": best_loss,
+                    "model_state_dict": model.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "metrics": row,
+                },
+                best_model_path,
+            )
+        _write_epoch_logs(run_dir, row, write_header=(epoch == 0))
+        if writer is not None:
+            writer.add_scalar("Loss/train", epoch_metrics["loss"], epoch + 1)
+            writer.add_scalar("Loss/classification", epoch_metrics["classification"], epoch + 1)
+            writer.add_scalar("Loss/ordinal", epoch_metrics["ordinal"], epoch + 1)
+            writer.add_scalar("Loss/regression", epoch_metrics["regression"], epoch + 1)
+            writer.add_scalar("LearningRate", optimizer.param_groups[0]["lr"], epoch + 1)
+            writer.add_scalar("EarlyStopping/best_loss", best_loss, epoch + 1)
+            writer.add_scalar("EarlyStopping/epochs_without_improvement", epochs_without_improvement, epoch + 1)
+            for metric_name, metric_value in eval_metrics.items():
+                if isinstance(metric_value, (int, float)):
+                    tag_name = metric_name.replace("test_", "")
+                    writer.add_scalar(f"Test/{tag_name}", metric_value, epoch + 1)
+            writer.flush()
+
+        last_metrics = dict(epoch_metrics)
+        last_metrics.update(eval_metrics)
+        if stopped_early:
+            break
+
+    if writer is not None:
+        writer.close()
+    if last_metrics is None:
+        raise RuntimeError("training produced no batches")
+    if best_model_path.exists():
+        try:
+            checkpoint = torch.load(best_model_path, map_location=device, weights_only=False)
+        except TypeError:
+            checkpoint = torch.load(best_model_path, map_location=device)
+        model.load_state_dict(checkpoint["model_state_dict"])
+        if eval_loader is not None:
+            last_metrics.update(_evaluate(model, eval_loader, device, max_batches=eval_max_batches))
+        best_epoch = int(checkpoint["epoch"])
+    last_metrics.update(
+        {
+            "epochs_ran": epoch + 1,
+            "steps": total_steps,
+            "best_loss": best_loss,
+            "best_epoch": best_epoch,
+            "best_model_path": str(best_model_path),
+            "stopped_early": stopped_early,
+            "run_dir": str(run_dir),
+        }
+    )
+    return last_metrics
+
+
+def run_placeholder_training(
+    epochs=1,
+    subjects=2,
+    windows_per_subject=16,
+    sequence_length=8,
+    batch_size=4,
+    embedding_dim=64,
+    attention_heads=4,
+    temporal_layers=1,
+    learning_rate=1e-3,
+    eog_dropout=0.2,
+    seed=0,
+    device="cpu",
+    max_batches=None,
+    run_dir=None,
+    tensorboard=False,
+    early_stopping_patience=None,
+    early_stopping_min_delta=0.0,
+):
+    dataset = SyntheticSeedVIGSequenceDataset(
+        subjects=subjects,
+        windows_per_subject=windows_per_subject,
+        sequence_length=sequence_length,
+        seed=seed,
+    )
+    return _run_training_loop(
+        dataset,
+        data_mode="synthetic",
+        epochs=epochs,
+        sequence_length=sequence_length,
+        batch_size=batch_size,
+        embedding_dim=embedding_dim,
+        attention_heads=attention_heads,
+        temporal_layers=temporal_layers,
+        learning_rate=learning_rate,
+        eog_dropout=eog_dropout,
+        seed=seed,
+        device=device,
+        max_batches=max_batches,
+        eval_max_batches=None,
+        run_dir=run_dir,
+        tensorboard=tensorboard,
+        early_stopping_patience=early_stopping_patience,
+        early_stopping_min_delta=early_stopping_min_delta,
+    )
+
+
+def run_training(
+    data_mode="synthetic",
+    data_root=DEFAULT_SEED_VIG_ROOT,
+    epochs=1,
+    subjects=2,
+    windows_per_subject=16,
+    sequence_length=8,
+    batch_size=4,
+    embedding_dim=64,
+    attention_heads=4,
+    temporal_layers=1,
+    learning_rate=1e-3,
+    eog_dropout=0.2,
+    seed=0,
+    device="cpu",
+    max_batches=None,
+    eval_max_batches=None,
+    split="train",
+    eval_split=None,
+    split_strategy="within_experiment_5fold",
+    fold=0,
+    eeg_feature="de_LDS",
+    eog_method="features_table_ica",
+    run_dir=None,
+    tensorboard=False,
+    early_stopping_patience=None,
+    early_stopping_min_delta=0.0,
+):
+    if data_mode == "synthetic":
+        dataset = SyntheticSeedVIGSequenceDataset(
+            subjects=subjects,
+            windows_per_subject=windows_per_subject,
+            sequence_length=sequence_length,
+            seed=seed,
+        )
+    elif data_mode == "seed_vig":
+        dataset = SeedVIGFeatureSequenceDataset(
+            root_path=data_root,
+            sequence_length=sequence_length,
+            eeg_feature=eeg_feature,
+            eog_method=eog_method,
+            split=split,
+            split_strategy=split_strategy,
+            fold=fold,
+        )
+        eval_dataset = None
+        if eval_split is not None:
+            eval_dataset = SeedVIGFeatureSequenceDataset(
+                root_path=data_root,
+                sequence_length=sequence_length,
+                eeg_feature=eeg_feature,
+                eog_method=eog_method,
+                split=eval_split,
+                split_strategy=split_strategy,
+                fold=fold,
+            )
+    else:
+        raise ValueError("data_mode must be `synthetic` or `seed_vig`")
+    if data_mode == "synthetic":
+        eval_dataset = None
+
+    return _run_training_loop(
+        dataset,
+        eval_dataset=eval_dataset,
+        data_mode=data_mode,
+        epochs=epochs,
+        sequence_length=sequence_length,
+        batch_size=batch_size,
+        embedding_dim=embedding_dim,
+        attention_heads=attention_heads,
+        temporal_layers=temporal_layers,
+        learning_rate=learning_rate,
+        eog_dropout=eog_dropout,
+        seed=seed,
+        device=device,
+        max_batches=max_batches,
+        eval_max_batches=eval_max_batches,
+        run_dir=run_dir,
+        tensorboard=tensorboard,
+        early_stopping_patience=early_stopping_patience,
+        early_stopping_min_delta=early_stopping_min_delta,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run SEED-VIG synthetic or real-data training.")
+    parser.add_argument("--data-mode", choices=("synthetic", "seed_vig"), default="synthetic")
+    parser.add_argument("--data-root", default=str(DEFAULT_SEED_VIG_ROOT))
+    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--subjects", type=int, default=2)
+    parser.add_argument("--windows-per-subject", type=int, default=16)
+    parser.add_argument("--sequence-length", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--embedding-dim", type=int, default=64)
+    parser.add_argument("--attention-heads", type=int, default=4)
+    parser.add_argument("--eog-dropout", type=float, default=0.2)
+    parser.add_argument("--learning-rate", type=float, default=1e-3)
+    parser.add_argument("--max-batches", type=int, default=None)
+    parser.add_argument("--eval-max-batches", type=int, default=None)
+    parser.add_argument("--split", choices=("all", "train", "test"), default="train")
+    parser.add_argument("--eval-split", choices=("none", "all", "train", "test"), default="test")
+    parser.add_argument(
+        "--split-strategy",
+        choices=("within_experiment_5fold", "group_subject"),
+        default="within_experiment_5fold",
+    )
+    parser.add_argument("--fold", type=int, default=0)
+    parser.add_argument("--eeg-feature", default="de_LDS")
+    parser.add_argument("--eog-method", default="features_table_ica")
+    parser.add_argument("--run-dir", default=None)
+    parser.add_argument("--tensorboard", action="store_true")
+    parser.add_argument("--early-stopping-patience", type=int, default=None)
+    parser.add_argument("--early-stopping-min-delta", type=float, default=0.0)
+    parser.add_argument("--device", default="cpu")
+    args = parser.parse_args()
+
+    metrics = run_training(
+        data_mode=args.data_mode,
+        data_root=args.data_root,
+        epochs=args.epochs,
+        subjects=args.subjects,
+        windows_per_subject=args.windows_per_subject,
+        sequence_length=args.sequence_length,
+        batch_size=args.batch_size,
+        embedding_dim=args.embedding_dim,
+        attention_heads=args.attention_heads,
+        eog_dropout=args.eog_dropout,
+        learning_rate=args.learning_rate,
+        max_batches=args.max_batches,
+        eval_max_batches=args.eval_max_batches,
+        split=args.split,
+        eval_split=None if args.eval_split == "none" else args.eval_split,
+        split_strategy=args.split_strategy,
+        fold=args.fold,
+        eeg_feature=args.eeg_feature,
+        eog_method=args.eog_method,
+        run_dir=args.run_dir,
+        tensorboard=args.tensorboard,
+        early_stopping_patience=args.early_stopping_patience,
+        early_stopping_min_delta=args.early_stopping_min_delta,
+        device=args.device,
+    )
+    for name, value in metrics.items():
+        if isinstance(value, bool):
+            print(f"{name}: {value}")
+        elif isinstance(value, (int, float)):
+            print(f"{name}: {value:.6f}")
+        else:
+            print(f"{name}: {value}")
+
+
+if __name__ == "__main__":
+    main()

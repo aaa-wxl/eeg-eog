@@ -1,0 +1,536 @@
+import subprocess
+import sys
+import tempfile
+import unittest
+import json
+from pathlib import Path
+
+import torch
+from torch.utils.data import DataLoader
+
+from model.data_processing import (
+    SeedVIGFeatureSequenceDataset,
+    SyntheticSeedVIGSequenceDataset,
+    discover_seed_vig_files,
+    perclos_to_ordinal_targets,
+    perclos_to_vigilance_class,
+    summarize_seed_vig_dataset,
+)
+from model.flexible_network import ExtensibleHMSTENet
+from model.training_utils import apply_auxiliary_modality_dropout, multitask_loss
+from experiments.train_placeholder import run_placeholder_training, run_training
+
+
+DATA_ROOT = Path(__file__).resolve().parents[2] / "data" / "SEED-VIG"
+
+
+class SeedVIGLabelTests(unittest.TestCase):
+    def test_perclos_thresholds_map_to_three_ordered_classes(self):
+        values = torch.tensor([0.0, 0.35, 0.3501, 0.70, 0.7001, 1.0])
+
+        labels = perclos_to_vigilance_class(values)
+
+        self.assertTrue(torch.equal(labels, torch.tensor([0, 0, 1, 1, 2, 2])))
+
+    def test_ordinal_targets_encode_ordered_vigilance_thresholds(self):
+        class_labels = torch.tensor([0, 1, 2])
+
+        ordinal = perclos_to_ordinal_targets(class_labels)
+
+        expected = torch.tensor([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]])
+        self.assertTrue(torch.equal(ordinal, expected))
+
+
+class SeedVIGPlaceholderDatasetTests(unittest.TestCase):
+    def test_synthetic_dataset_returns_unified_multimodal_sequence_sample(self):
+        dataset = SyntheticSeedVIGSequenceDataset(
+            subjects=2,
+            windows_per_subject=6,
+            sequence_length=4,
+            seed=7,
+        )
+
+        sample = dataset[0]
+
+        self.assertEqual(sample["subject_id"].item(), 0)
+        self.assertEqual(tuple(sample["modalities"]["eeg"].shape), (4, 21, 25))
+        self.assertEqual(tuple(sample["modalities"]["eog"].shape), (4, 36))
+        self.assertEqual(tuple(sample["targets"]["perclos"].shape), (4,))
+        self.assertEqual(sample["targets"]["class"].ndim, 0)
+        self.assertEqual(tuple(sample["targets"]["ordinal"].shape), (2,))
+        self.assertEqual(sample["modality_mask"]["eeg"].item(), 1.0)
+        self.assertEqual(sample["modality_mask"]["eog"].item(), 1.0)
+        self.assertEqual(sample["modality_mask"]["ecg"].item(), 0.0)
+        self.assertEqual(sample["modality_mask"]["resp"].item(), 0.0)
+
+    def test_sequences_do_not_cross_subject_boundaries(self):
+        dataset = SyntheticSeedVIGSequenceDataset(
+            subjects=2,
+            windows_per_subject=5,
+            sequence_length=3,
+            seed=11,
+        )
+
+        subject_ids = [dataset[i]["subject_id"].item() for i in range(len(dataset))]
+
+        self.assertEqual(subject_ids, [0, 0, 0, 1, 1, 1])
+
+
+class SeedVIGRealDatasetTests(unittest.TestCase):
+    def test_discovers_all_real_seed_vig_feature_file_pairs(self):
+        pairs = discover_seed_vig_files(DATA_ROOT)
+
+        self.assertEqual(len(pairs), 23)
+        first = pairs[0]
+        self.assertTrue(first.eeg_path.exists())
+        self.assertTrue(first.forehead_eeg_path.exists())
+        self.assertTrue(first.eog_path.exists())
+        self.assertTrue(first.label_path.exists())
+
+    def test_real_dataset_returns_unified_sequence_sample(self):
+        dataset = SeedVIGFeatureSequenceDataset(
+            root_path=DATA_ROOT,
+            sequence_length=4,
+            split="all",
+        )
+
+        sample = dataset[0]
+
+        self.assertEqual(tuple(sample["modalities"]["eeg"].shape), (4, 21, 25))
+        self.assertEqual(tuple(sample["modalities"]["eog"].shape), (4, 36))
+        self.assertEqual(tuple(sample["targets"]["perclos"].shape), (4,))
+        self.assertGreaterEqual(sample["targets"]["perclos"].min().item(), 0.0)
+        self.assertLessEqual(sample["targets"]["perclos"].max().item(), 1.0)
+        self.assertEqual(sample["modality_mask"]["eeg"].item(), 1.0)
+        self.assertEqual(sample["modality_mask"]["eog"].item(), 1.0)
+        self.assertEqual(sample["window_index"].item(), 0)
+        self.assertEqual(sample["session_fold"].item(), 0)
+        self.assertIsInstance(sample["experiment_id"], str)
+
+    def test_real_dataset_sequences_do_not_cross_session_fold_boundary(self):
+        dataset = SeedVIGFeatureSequenceDataset(
+            root_path=DATA_ROOT,
+            sequence_length=8,
+            split="all",
+        )
+
+        for item in dataset.sequence_index:
+            self.assertEqual(item.start // 177, (item.start + dataset.sequence_length - 1) // 177)
+
+    def test_real_dataset_summary_reports_expected_experiment_count(self):
+        summary = summarize_seed_vig_dataset(DATA_ROOT)
+
+        self.assertEqual(summary["experiments"], 23)
+        self.assertEqual(summary["samples_per_experiment"], 885)
+        self.assertIn("class_counts", summary)
+
+    def test_within_experiment_train_and_test_splits_do_not_share_session_fold(self):
+        train_dataset = SeedVIGFeatureSequenceDataset(
+            root_path=DATA_ROOT,
+            sequence_length=8,
+            split="train",
+            split_strategy="within_experiment_5fold",
+            fold=0,
+        )
+        test_dataset = SeedVIGFeatureSequenceDataset(
+            root_path=DATA_ROOT,
+            sequence_length=8,
+            split="test",
+            split_strategy="within_experiment_5fold",
+            fold=0,
+        )
+
+        train_folds = {item.session_fold for item in train_dataset.sequence_index}
+        test_folds = {item.session_fold for item in test_dataset.sequence_index}
+
+        self.assertEqual(test_folds, {0})
+        self.assertNotIn(0, train_folds)
+
+    def test_seed_vig_inspection_script_reports_dataset_summary(self):
+        repo_root = Path(__file__).resolve().parents[1]
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                "experiments/inspect_seed_vig.py",
+                "--data-root",
+                str(DATA_ROOT),
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("experiments: 23", result.stdout)
+        self.assertIn("samples_per_experiment: 885", result.stdout)
+
+
+class ExtensibleHMSTENetTests(unittest.TestCase):
+    def test_model_forward_returns_multitask_outputs_for_eeg_eog_batch(self):
+        dataset = SyntheticSeedVIGSequenceDataset(
+            subjects=1,
+            windows_per_subject=5,
+            sequence_length=4,
+            seed=13,
+        )
+        sample = dataset[0]
+        modalities = {
+            name: value.unsqueeze(0)
+            for name, value in sample["modalities"].items()
+            if name in ("eeg", "eog")
+        }
+        modality_mask = {
+            name: value.unsqueeze(0)
+            for name, value in sample["modality_mask"].items()
+        }
+        model = ExtensibleHMSTENet(
+            eeg_channels=21,
+            eeg_freq_bins=25,
+            eog_features=36,
+            sequence_length=4,
+            embedding_dim=32,
+            temporal_layers=1,
+            attention_heads=4,
+        )
+
+        outputs = model(modalities, modality_mask=modality_mask)
+
+        self.assertEqual(tuple(outputs["class_logits"].shape), (1, 3))
+        self.assertEqual(tuple(outputs["ordinal_logits"].shape), (1, 2))
+        self.assertEqual(tuple(outputs["perclos"].shape), (1, 1))
+        self.assertIn("eeg", outputs["fusion_weights"])
+        self.assertIn("eog", outputs["fusion_weights"])
+
+
+class TrainingUtilityTests(unittest.TestCase):
+    def test_auxiliary_modality_dropout_masks_eog_but_keeps_eeg_required(self):
+        dataset = SyntheticSeedVIGSequenceDataset(
+            subjects=1,
+            windows_per_subject=5,
+            sequence_length=4,
+            seed=17,
+        )
+        batch = next(iter(DataLoader(dataset, batch_size=2)))
+
+        dropped = apply_auxiliary_modality_dropout(batch, drop_probability=1.0, modalities=("eog",))
+
+        self.assertTrue(torch.all(dropped["modality_mask"]["eeg"] == 1.0))
+        self.assertTrue(torch.all(dropped["modality_mask"]["eog"] == 0.0))
+        self.assertTrue(torch.all(dropped["modalities"]["eog"] == 0.0))
+
+    def test_multitask_loss_backpropagates_for_placeholder_batch(self):
+        dataset = SyntheticSeedVIGSequenceDataset(
+            subjects=1,
+            windows_per_subject=6,
+            sequence_length=4,
+            seed=19,
+        )
+        batch = next(iter(DataLoader(dataset, batch_size=2)))
+        model = ExtensibleHMSTENet(
+            eeg_channels=21,
+            eeg_freq_bins=25,
+            eog_features=36,
+            sequence_length=4,
+            embedding_dim=32,
+            temporal_layers=1,
+            attention_heads=4,
+        )
+
+        outputs = model(batch["modalities"], modality_mask=batch["modality_mask"])
+        loss, components = multitask_loss(outputs, batch["targets"])
+        loss.backward()
+
+        self.assertEqual(loss.ndim, 0)
+        self.assertGreater(float(loss.detach()), 0.0)
+        self.assertIn("classification", components)
+        self.assertIn("ordinal", components)
+        self.assertIn("regression", components)
+        self.assertIsNotNone(model.classifier.weight.grad)
+
+
+class PlaceholderTrainingScriptTests(unittest.TestCase):
+    def test_placeholder_training_runs_one_epoch_on_synthetic_data(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            metrics = run_placeholder_training(
+                epochs=1,
+                subjects=2,
+                windows_per_subject=6,
+                sequence_length=4,
+                batch_size=2,
+                embedding_dim=16,
+                attention_heads=4,
+                seed=23,
+                run_dir=Path(temp_dir) / "synthetic",
+            )
+
+        self.assertIn("loss", metrics)
+        self.assertIn("classification", metrics)
+        self.assertGreater(metrics["loss"], 0.0)
+
+    def test_training_writes_metrics_logs_tensorboard_events_and_early_stops(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            run_dir = Path(temp_dir) / "run"
+
+            metrics = run_training(
+                data_mode="synthetic",
+                epochs=5,
+                subjects=1,
+                windows_per_subject=6,
+                sequence_length=4,
+                batch_size=2,
+                embedding_dim=16,
+                attention_heads=4,
+                max_batches=1,
+                early_stopping_patience=0,
+                early_stopping_min_delta=999.0,
+                run_dir=run_dir,
+                tensorboard=True,
+                seed=31,
+            )
+
+            metrics_csv = run_dir / "metrics.csv"
+            metrics_jsonl = run_dir / "metrics.jsonl"
+            event_files = list(run_dir.glob("events.out.tfevents.*"))
+
+            self.assertTrue(metrics["stopped_early"])
+            self.assertEqual(metrics["epochs_ran"], 2)
+            self.assertTrue(metrics_csv.exists())
+            self.assertTrue(metrics_jsonl.exists())
+            self.assertGreater(metrics_csv.stat().st_size, 0)
+            self.assertGreater(metrics_jsonl.stat().st_size, 0)
+            self.assertTrue(event_files)
+
+    def test_training_reports_test_metrics_for_seed_vig_split(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            run_dir = Path(temp_dir) / "seed_vig_eval"
+
+            metrics = run_training(
+                data_mode="seed_vig",
+                data_root=DATA_ROOT,
+                epochs=1,
+                sequence_length=4,
+                batch_size=2,
+                embedding_dim=16,
+                attention_heads=4,
+                max_batches=1,
+                eval_max_batches=1,
+                split="train",
+                eval_split="test",
+                fold=0,
+                run_dir=run_dir,
+                seed=37,
+            )
+
+            self.assertIn("test_loss", metrics)
+            self.assertIn("test_accuracy", metrics)
+            self.assertIn("test_macro_f1", metrics)
+            self.assertIn("test_balanced_accuracy", metrics)
+            self.assertIn("test_rmse", metrics)
+            self.assertTrue((run_dir / "metrics.csv").read_text(encoding="utf-8").startswith("epoch,"))
+
+    def test_training_saves_best_checkpoint_and_reports_its_test_metrics(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            run_dir = Path(temp_dir) / "seed_vig_best"
+
+            metrics = run_training(
+                data_mode="seed_vig",
+                data_root=DATA_ROOT,
+                epochs=2,
+                sequence_length=4,
+                batch_size=2,
+                embedding_dim=16,
+                attention_heads=4,
+                max_batches=1,
+                eval_max_batches=1,
+                split="train",
+                eval_split="test",
+                fold=0,
+                run_dir=run_dir,
+                seed=41,
+            )
+
+            best_model_path = run_dir / "best_model.pt"
+            self.assertTrue(best_model_path.exists())
+            self.assertEqual(metrics["best_model_path"], str(best_model_path))
+            self.assertIn("best_epoch", metrics)
+            self.assertAlmostEqual(metrics["test_loss"], metrics["best_loss"], places=6)
+
+    def test_seed_vig_training_runs_one_epoch_on_real_data_subset(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            metrics = run_training(
+                data_mode="seed_vig",
+                data_root=DATA_ROOT,
+                epochs=1,
+                sequence_length=4,
+                batch_size=2,
+                embedding_dim=16,
+                attention_heads=4,
+                max_batches=1,
+                seed=29,
+                run_dir=Path(temp_dir) / "seed_vig",
+            )
+
+        self.assertIn("loss", metrics)
+        self.assertGreater(metrics["loss"], 0.0)
+
+    def test_placeholder_training_script_runs_from_repository_root(self):
+        repo_root = Path(__file__).resolve().parents[1]
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                "experiments/train_placeholder.py",
+                "--epochs",
+                "1",
+                "--subjects",
+                "1",
+                "--windows-per-subject",
+                "5",
+                "--sequence-length",
+                "4",
+                "--batch-size",
+                "2",
+                "--embedding-dim",
+                "16",
+                "--attention-heads",
+                "4",
+                "--run-dir",
+                str(Path(tempfile.gettempdir()) / "hmstenet_test_synthetic"),
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("loss:", result.stdout)
+
+    def test_seed_vig_training_script_runs_from_repository_root(self):
+        repo_root = Path(__file__).resolve().parents[1]
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                "experiments/train_placeholder.py",
+                "--data-mode",
+                "seed_vig",
+                "--data-root",
+                str(DATA_ROOT),
+                "--epochs",
+                "1",
+                "--sequence-length",
+                "4",
+                "--batch-size",
+                "2",
+                "--embedding-dim",
+                "16",
+                "--attention-heads",
+                "4",
+                "--max-batches",
+                "1",
+                "--run-dir",
+                str(Path(tempfile.gettempdir()) / "hmstenet_test_seed_vig"),
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("loss:", result.stdout)
+
+
+class FoldSummaryScriptTests(unittest.TestCase):
+    def test_summarizes_fold_metrics_as_mean_and_std(self):
+        from experiments.summarize_folds import summarize_fold_runs
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            run_root = Path(temp_dir)
+            values = [
+                {"test_accuracy": 0.70, "test_macro_f1": 0.60, "test_rmse": 0.10, "best_epoch": 2},
+                {"test_accuracy": 0.80, "test_macro_f1": 0.70, "test_rmse": 0.20, "best_epoch": 4},
+                {"test_accuracy": 0.90, "test_macro_f1": 0.80, "test_rmse": 0.30, "best_epoch": 6},
+            ]
+            run_dirs = []
+            for fold, metrics in enumerate(values):
+                run_dir = run_root / f"seed_vig_baseline_best_f{fold}"
+                run_dir.mkdir()
+                with (run_dir / "metrics.jsonl").open("w", encoding="utf-8") as handle:
+                    handle.write(json.dumps({"test_accuracy": 0.0}) + "\n")
+                    handle.write(json.dumps(metrics) + "\n")
+                run_dirs.append(run_dir)
+
+            summary = summarize_fold_runs(run_dirs, metrics=("test_accuracy", "test_macro_f1", "test_rmse"))
+
+        self.assertEqual(summary["fold_count"], 3)
+        self.assertAlmostEqual(summary["metrics"]["test_accuracy"]["mean"], 0.80)
+        self.assertAlmostEqual(summary["metrics"]["test_accuracy"]["std"], 0.08164965809277262)
+        self.assertAlmostEqual(summary["metrics"]["test_macro_f1"]["mean"], 0.70)
+        self.assertAlmostEqual(summary["metrics"]["test_rmse"]["mean"], 0.20)
+
+    def test_fold_summary_script_reports_missing_runs_without_crashing(self):
+        repo_root = Path(__file__).resolve().parents[1]
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            run_root = Path(temp_dir)
+            run_dir = run_root / "seed_vig_baseline_best_f0"
+            run_dir.mkdir()
+            with (run_dir / "metrics.jsonl").open("w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"test_accuracy": 0.75, "test_macro_f1": 0.74}) + "\n")
+
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "experiments/summarize_folds.py",
+                    "--run-root",
+                    str(run_root),
+                    "--prefix",
+                    "seed_vig_baseline_best_f",
+                    "--folds",
+                    "0",
+                    "1",
+                ],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Found folds: 1", result.stdout)
+        self.assertIn("Missing runs:", result.stdout)
+        self.assertIn("test_accuracy", result.stdout)
+
+    def test_fold_summary_prefers_best_checkpoint_metrics_over_last_log_row(self):
+        from experiments.summarize_folds import load_latest_metrics
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            run_dir = Path(temp_dir) / "seed_vig_baseline_best_f0"
+            run_dir.mkdir()
+            with (run_dir / "metrics.jsonl").open("w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"test_accuracy": 0.10, "test_loss": 2.0}) + "\n")
+            torch.save(
+                {
+                    "epoch": 3,
+                    "metrics": {
+                        "test_accuracy": 0.90,
+                        "test_loss": 0.5,
+                        "best_epoch": 3,
+                    },
+                },
+                run_dir / "best_model.pt",
+            )
+
+            metrics = load_latest_metrics(run_dir)
+
+        self.assertAlmostEqual(metrics["test_accuracy"], 0.90)
+        self.assertAlmostEqual(metrics["test_loss"], 0.5)
+        self.assertEqual(metrics["best_epoch"], 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
