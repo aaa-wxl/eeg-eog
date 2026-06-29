@@ -616,6 +616,57 @@ conda run -n torch python experiments\train_original_hmstenet.py --data-root ..\
 
 二分类结论：Ours 明显优于 repaired HMS-TENet，说明当前基于 SEED-VIG EEG+EOG 的改造是有效的；但 Random Forest 的二分类准确率略高于 Ours。Ours 的核心优势仍然是同时保持较好的分类结果和明显更强的连续 PERCLOS 估计能力。
 
+## Binary Group-Subject Fair Eval
+
+### 实验设置
+
+这一组用于回答：在严格跨被试二分类设置下，`Ours / Random Forest / repaired HMS-TENet` 谁更强。
+
+```text
+任务：binary classification + PERCLOS regression
+标签：PERCLOS <= 0.35 为 class 0，PERCLOS > 0.35 为 class 1
+划分：group_subject
+选择模型：val_loss
+测试：test subject fold 只在最后评估一次
+```
+
+运行目录：
+
+```text
+Ours:              runs/fair_eval_group_subject_ours_binary_f*
+Random Forest:     runs/fair_eval_group_subject_rf_binary_f*
+Repaired HMS-TENet: D:\eeg-eog\HMS-TENet-repro-original\runs\fair_eval_group_subject_hmstenet_binary_f*
+```
+
+### 汇总结果
+
+| Model | Accuracy (%) | Macro-F1 (%) | Balanced Acc (%) | Kappa | MAE | RMSE | Pearson |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Repaired HMS-TENet | **74.06 +/- 8.78** | **70.55 +/- 10.61** | **70.57 +/- 11.26** | **0.4135 +/- 0.2125** | 0.4145 +/- 0.0371 | 0.4866 +/- 0.0326 | 0.3661 +/- 0.1084 |
+| Ours | 63.33 +/- 9.03 | 59.50 +/- 7.26 | 61.56 +/- 5.67 | 0.2306 +/- 0.1349 | **0.2077 +/- 0.0428** | **0.2567 +/- 0.0483** | **0.5357 +/- 0.1873** |
+| Random Forest | 65.48 +/- 10.65 | 52.97 +/- 14.04 | 56.34 +/- 11.05 | 0.1423 +/- 0.2415 | 0.4808 +/- 0.0682 | 0.5485 +/- 0.0572 | 0.2294 +/- 0.1492 |
+
+### 结果分析
+
+严格跨被试二分类下，repaired HMS-TENet 的分类指标明显最好，说明 HMS-TENet 的拓扑注意力和 split-band fusion 对跨被试二分类仍有价值。Ours 在分类上落后，但 PERCLOS 连续估计明显最好：
+
+```text
+Pearson:
+Ours              0.5357
+Repaired HMS-TENet 0.3661
+Random Forest     0.2294
+```
+
+Random Forest 的 Accuracy 不低，但 Macro-F1 和 class 0 recall 明显较弱，说明它更偏向预测多数类，不适合作为疲劳程度估计模型。
+
+这一组结果进一步说明：当前 Ours 不适合只按二分类 Accuracy 作为唯一主指标。更合理的论文定位是：
+
+```text
+HMS-TENet 类结构更擅长跨被试二分类；
+Ours 更擅长连续 PERCLOS 疲劳程度估计；
+SEED-VIG 原始标签是连续 PERCLOS，因此回归指标应作为核心评价之一。
+```
+
 ## Paper-Style Intra-Subject 复现实验
 
 ### 目的
