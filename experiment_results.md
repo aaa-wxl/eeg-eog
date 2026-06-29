@@ -615,3 +615,68 @@ conda run -n torch python experiments\train_original_hmstenet.py --data-root ..\
 | Repaired HMS-TENet | 76.69 +/- 2.92 | 73.49 +/- 2.24 | 74.58 +/- 3.37 | 0.4761 +/- 0.0425 | 0.3930 +/- 0.0318 | 0.4638 +/- 0.0256 | 0.4451 +/- 0.0489 |
 
 二分类结论：Ours 明显优于 repaired HMS-TENet，说明当前基于 SEED-VIG EEG+EOG 的改造是有效的；但 Random Forest 的二分类准确率略高于 Ours。Ours 的核心优势仍然是同时保持较好的分类结果和明显更强的连续 PERCLOS 估计能力。
+
+## Paper-Style Intra-Subject 复现实验
+
+### 目的
+
+HMS-TENet 原文 Table 3 报告了非常高的 intra-subject 结果：
+
+```text
+Classification Accuracy mean = 97.96%
+Regression COR mean           = 0.9883
+Regression RMSE mean          = 0.0396
+```
+
+为了判断该高分主要来自模型本身还是实验协议差异，我们在 `HMS-TENet-repro-original` 中增加了 paper-style 宽松复现实验。
+
+### 设置
+
+- 代码分支：`repro/paper-style-intra-subject`
+- 脚本：`experiments/train_paper_style_intra_subject.py`
+- 数据：SEED-VIG 官方特征
+- 单位：23 个实验文件逐一训练/测试
+- 唯一 subject 数：21 个，其中 subject 4 和 5 各有两个实验文件
+- 分类任务：binary，`PERCLOS <= 0.35` 为 class 0，`PERCLOS > 0.35` 为 class 1
+- 划分方式：同一实验文件内随机窗口划分
+
+```text
+train: 70%
+val:   10%
+test:  20%
+```
+
+该设置是为了接近原文 Table 3 的 intra-subject 风格，属于宽松复现实验，不作为正式论文主表。
+
+### 结果
+
+运行目录：
+
+```text
+D:\eeg-eog\HMS-TENet-repro-original\runs\paper_style_intra_experiment_binary
+```
+
+| Setting | Rows | Accuracy (%) | Macro-F1 (%) | COR | RMSE |
+|---|---:|---:|---:|---:|---:|
+| Paper-style intra-experiment | 23 | 88.64 +/- 6.63 | 77.72 +/- 14.14 | 0.8803 +/- 0.1675 | 0.0850 +/- 0.0480 |
+| HMS-TENet paper Table 3 | 23 subjects | 97.96 +/- 2.13 | 98.30 +/- 1.67 | 0.9883 +/- 0.0080 | 0.0396 +/- 0.0141 |
+
+### 解释
+
+Paper-style 随机窗口划分确实会显著提高结果，但当前复现仍低于原文 Table 3。主要可能原因：
+
+```text
+1. 原文分类阈值没有明确公开，当前按常见 0.35 二分类实现；
+2. 原文使用 alpha/beta/gamma 三个频带 DE 特征，而当前从 2Hz 25-bin 特征近似重采样；
+3. 原文 split-band fusion 的输入构造与公开代码/当前适配仍可能不完全一致；
+4. 原文可能使用了更宽松或不同的 intra-subject 划分；
+5. 本地数据是 23 个实验文件，但唯一 subject id 为 21 个，subject 4 和 5 各有两个 session。
+```
+
+因此，原文 97% 不应直接和当前 strict fair eval 结果比较。更合理的论文写法是：
+
+```text
+宽松 intra-subject 协议下，repaired HMS-TENet 可达到约 88.64%；
+严格 train/val/test fair eval 下，Ours 二分类达到 80.78%，明显优于 repaired HMS-TENet 的 76.69%；
+Ours 的主要优势体现在连续 PERCLOS 估计，而不是单纯追求最高分类准确率。
+```
