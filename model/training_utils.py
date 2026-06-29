@@ -2,6 +2,21 @@ import torch
 import torch.nn.functional as F
 
 
+LOSS_MODE_WEIGHTS = {
+    "classification": (1.0, 0.0, 0.0),
+    "classification_ordinal": (1.0, 0.5, 0.0),
+    "classification_regression": (1.0, 0.0, 0.5),
+    "full": (1.0, 0.5, 0.5),
+}
+
+
+def resolve_loss_weights(loss_mode):
+    if loss_mode not in LOSS_MODE_WEIGHTS:
+        supported = ", ".join(sorted(LOSS_MODE_WEIGHTS))
+        raise ValueError(f"unsupported loss_mode `{loss_mode}`. Supported: {supported}")
+    return LOSS_MODE_WEIGHTS[loss_mode]
+
+
 def apply_auxiliary_modality_dropout(batch, drop_probability=0.2, modalities=("eog",)):
     """Drop optional modalities while keeping EEG available."""
     if not 0.0 <= drop_probability <= 1.0:
@@ -37,11 +52,20 @@ def apply_auxiliary_modality_dropout(batch, drop_probability=0.2, modalities=("e
 def multitask_loss(
     outputs,
     targets,
-    classification_weight=1.0,
-    ordinal_weight=0.5,
-    regression_weight=0.5,
+    classification_weight=None,
+    ordinal_weight=None,
+    regression_weight=None,
+    loss_mode="full",
 ):
     """Combine three-class, ordinal, and PERCLOS regression objectives."""
+    default_classification, default_ordinal, default_regression = resolve_loss_weights(loss_mode)
+    if classification_weight is None:
+        classification_weight = default_classification
+    if ordinal_weight is None:
+        ordinal_weight = default_ordinal
+    if regression_weight is None:
+        regression_weight = default_regression
+
     class_target = targets["class"].long()
     ordinal_target = targets["ordinal"].float()
     perclos_target = targets["perclos"].float()

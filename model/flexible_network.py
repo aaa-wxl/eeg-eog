@@ -2,6 +2,9 @@ import torch
 import torch.nn as nn
 
 
+EEG_ENCODER_CHOICES = ("mlp", "channel_frequency")
+
+
 class EEGFeatureEncoder(nn.Module):
     def __init__(self, channels=21, freq_bins=25, embedding_dim=128):
         super().__init__()
@@ -25,6 +28,93 @@ class EEGFeatureEncoder(nn.Module):
                 f"{(self.channels, self.freq_bins)}, got {tuple(eeg.shape[-2:])}"
             )
         return self.encoder(eeg)
+
+
+class ChannelFrequencyEEGEncoder(nn.Module):
+    """Lightweight EEG encoder with explicit frequency-axis and channel-axis attention."""
+
+    def __init__(
+        self,
+        channels=21,
+        freq_bins=25,
+        embedding_dim=128,
+        attention_heads=4,
+        dropout=0.1,
+    ):
+        super().__init__()
+        if embedding_dim % attention_heads != 0:
+            raise ValueError("embedding_dim must be divisible by attention_heads")
+
+        self.channels = channels
+        self.freq_bins = freq_bins
+        self.embedding_dim = embedding_dim
+        self.value_projection = nn.Linear(1, embedding_dim)
+        self.frequency_embedding = nn.Parameter(torch.zeros(1, 1, 1, freq_bins, embedding_dim))
+        self.channel_embedding = nn.Parameter(torch.zeros(1, 1, channels, embedding_dim))
+
+        frequency_layer = nn.TransformerEncoderLayer(
+            d_model=embedding_dim,
+            nhead=attention_heads,
+            dim_feedforward=embedding_dim * 2,
+            dropout=dropout,
+            batch_first=True,
+            activation="gelu",
+        )
+        channel_layer = nn.TransformerEncoderLayer(
+            d_model=embedding_dim,
+            nhead=attention_heads,
+            dim_feedforward=embedding_dim * 2,
+            dropout=dropout,
+            batch_first=True,
+            activation="gelu",
+        )
+        self.frequency_attention = nn.TransformerEncoder(frequency_layer, num_layers=1)
+        self.channel_attention = nn.TransformerEncoder(channel_layer, num_layers=1)
+        self.output_projection = nn.Sequential(
+            nn.LayerNorm(embedding_dim),
+            nn.Linear(embedding_dim, embedding_dim),
+        )
+
+    def forward(self, eeg):
+        if eeg.ndim != 4:
+            raise ValueError("eeg must have shape [batch, time, channels, freq_bins]")
+        if eeg.shape[-2:] != (self.channels, self.freq_bins):
+            raise ValueError(
+                "eeg shape mismatch: expected last dims "
+                f"{(self.channels, self.freq_bins)}, got {tuple(eeg.shape[-2:])}"
+            )
+
+        batch_size, sequence_length, channels, freq_bins = eeg.shape
+        frequency_tokens = self.value_projection(eeg.unsqueeze(-1))
+        frequency_tokens = frequency_tokens + self.frequency_embedding
+        frequency_tokens = frequency_tokens.reshape(
+            batch_size * sequence_length * channels,
+            freq_bins,
+            self.embedding_dim,
+        )
+        frequency_tokens = self.frequency_attention(frequency_tokens)
+        channel_tokens = frequency_tokens.mean(dim=1)
+        channel_tokens = channel_tokens.reshape(
+            batch_size,
+            sequence_length,
+            channels,
+            self.embedding_dim,
+        )
+
+        channel_tokens = channel_tokens + self.channel_embedding
+        channel_tokens = channel_tokens.reshape(
+            batch_size * sequence_length,
+            channels,
+            self.embedding_dim,
+        )
+        channel_tokens = self.channel_attention(channel_tokens)
+        window_embeddings = channel_tokens.mean(dim=1)
+        window_embeddings = window_embeddings.reshape(
+            batch_size,
+            sequence_length,
+            self.embedding_dim,
+        )
+        return self.output_projection(window_embeddings)
 
 
 class VectorFeatureEncoder(nn.Module):
@@ -62,16 +152,34 @@ class ExtensibleHMSTENet(nn.Module):
         temporal_layers=1,
         attention_heads=4,
         dropout=0.1,
+        eeg_encoder="mlp",
     ):
         super().__init__()
         if embedding_dim % attention_heads != 0:
             raise ValueError("embedding_dim must be divisible by attention_heads")
+        if temporal_layers < 0:
+            raise ValueError("temporal_layers must be greater than or equal to 0")
+        if eeg_encoder not in EEG_ENCODER_CHOICES:
+            raise ValueError(f"eeg_encoder must be one of: {EEG_ENCODER_CHOICES}")
 
         self.sequence_length = sequence_length
         self.embedding_dim = embedding_dim
+        self.temporal_layers = temporal_layers
+        self.eeg_encoder_name = eeg_encoder
+        if eeg_encoder == "channel_frequency":
+            eeg_module = ChannelFrequencyEEGEncoder(
+                eeg_channels,
+                eeg_freq_bins,
+                embedding_dim,
+                attention_heads=attention_heads,
+                dropout=dropout,
+            )
+        else:
+            eeg_module = EEGFeatureEncoder(eeg_channels, eeg_freq_bins, embedding_dim)
+
         self.encoders = nn.ModuleDict(
             {
-                "eeg": EEGFeatureEncoder(eeg_channels, eeg_freq_bins, embedding_dim),
+                "eeg": eeg_module,
                 "eog": VectorFeatureEncoder(eog_features, embedding_dim),
             }
         )
@@ -106,8 +214,6 @@ class ExtensibleHMSTENet(nn.Module):
             if name in modalities:
                 embeddings[name] = encoder(modalities[name])
 
-        if "eeg" not in embeddings:
-            raise ValueError("eeg modality is required")
         if not embeddings:
             raise ValueError("at least one supported modality is required")
 

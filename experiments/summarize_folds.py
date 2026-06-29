@@ -15,6 +15,16 @@ DEFAULT_METRICS = (
     "test_accuracy",
     "test_macro_f1",
     "test_balanced_accuracy",
+    "test_cohen_kappa",
+    "test_class_0_precision",
+    "test_class_0_recall",
+    "test_class_0_f1",
+    "test_class_1_precision",
+    "test_class_1_recall",
+    "test_class_1_f1",
+    "test_class_2_precision",
+    "test_class_2_recall",
+    "test_class_2_f1",
     "test_mae",
     "test_rmse",
     "test_pearson",
@@ -29,6 +39,86 @@ def _as_float(value):
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _safe_divide(numerator, denominator):
+    if denominator == 0:
+        return 0.0
+    return numerator / denominator
+
+
+def _parse_confusion_matrix(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(value, list) or not value:
+        return None
+    try:
+        matrix = [[int(item) for item in row] for row in value]
+    except (TypeError, ValueError):
+        return None
+    if any(len(row) != len(matrix) for row in matrix):
+        return None
+    return matrix
+
+
+def _classification_metrics_from_confusion(confusion):
+    num_classes = len(confusion)
+    total = sum(sum(row) for row in confusion)
+    correct = sum(confusion[index][index] for index in range(num_classes))
+    accuracy = _safe_divide(correct, total)
+
+    row_totals = [sum(row) for row in confusion]
+    column_totals = [sum(confusion[row][column] for row in range(num_classes)) for column in range(num_classes)]
+    expected_accuracy = _safe_divide(
+        sum(row_totals[index] * column_totals[index] for index in range(num_classes)),
+        total * total,
+    )
+    if expected_accuracy == 1.0:
+        cohen_kappa = 0.0
+    else:
+        cohen_kappa = _safe_divide(accuracy - expected_accuracy, 1.0 - expected_accuracy)
+
+    precisions = []
+    recalls = []
+    f1_scores = []
+    for class_index in range(num_classes):
+        true_positive = confusion[class_index][class_index]
+        false_positive = column_totals[class_index] - true_positive
+        false_negative = row_totals[class_index] - true_positive
+        precision = _safe_divide(true_positive, true_positive + false_positive)
+        recall = _safe_divide(true_positive, true_positive + false_negative)
+        f1 = _safe_divide(2.0 * precision * recall, precision + recall)
+        precisions.append(precision)
+        recalls.append(recall)
+        f1_scores.append(f1)
+
+    metrics = {
+        "test_accuracy": accuracy,
+        "test_macro_f1": sum(f1_scores) / num_classes,
+        "test_balanced_accuracy": sum(recalls) / num_classes,
+        "test_cohen_kappa": cohen_kappa,
+    }
+    for class_index in range(num_classes):
+        metrics[f"test_class_{class_index}_precision"] = precisions[class_index]
+        metrics[f"test_class_{class_index}_recall"] = recalls[class_index]
+        metrics[f"test_class_{class_index}_f1"] = f1_scores[class_index]
+    return metrics
+
+
+def augment_classification_metrics(row):
+    row = dict(row)
+    confusion = _parse_confusion_matrix(row.get("test_confusion_matrix"))
+    if confusion is None:
+        return row
+    derived = _classification_metrics_from_confusion(confusion)
+    for name, value in derived.items():
+        row.setdefault(name, value)
+    return row
 
 
 def load_latest_metrics(run_dir):
@@ -50,7 +140,7 @@ def load_latest_metrics(run_dir):
                 metrics = dict(metrics)
                 metrics.setdefault("best_epoch", checkpoint.get("epoch"))
                 metrics.setdefault("best_model_path", str(checkpoint_path))
-                return metrics
+                return augment_classification_metrics(metrics)
         except Exception:
             pass
 
@@ -59,14 +149,14 @@ def load_latest_metrics(run_dir):
         lines = [line for line in lines if line]
         if not lines:
             raise ValueError(f"empty metrics.jsonl: {jsonl_path}")
-        return json.loads(lines[-1])
+        return augment_classification_metrics(json.loads(lines[-1]))
 
     if csv_path.exists():
         with csv_path.open("r", newline="", encoding="utf-8") as handle:
             rows = list(csv.DictReader(handle))
         if not rows:
             raise ValueError(f"empty metrics.csv: {csv_path}")
-        return rows[-1]
+        return augment_classification_metrics(rows[-1])
 
     raise FileNotFoundError(f"missing metrics.jsonl or metrics.csv in {run_dir}")
 

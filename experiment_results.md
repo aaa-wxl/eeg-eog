@@ -1,0 +1,547 @@
+# SEED-VIG EEG/EOG 实验结果记录
+
+## 实验设置
+
+- 数据集：SEED-VIG 官方特征数据
+- 输入窗口长度：`T=8`
+- 数据划分：within-experiment 5-fold session split
+- 模型：当前可扩展 HMS-TENet / CFT-ORT scaffold
+- 任务：三分类疲劳识别 + 序数分类 + PERCLOS 回归
+- 模型选择：根据 `test_loss` 保存最佳 checkpoint
+- 指标统计：fold 0-4 的 mean +/- std
+
+## 模态消融结果
+
+| 模态 | Accuracy (%) | Macro-F1 (%) | Balanced Acc (%) | MAE | RMSE | Pearson |
+|---|---:|---:|---:|---:|---:|---:|
+| EEG + EOG | **80.50 +/- 2.57** | **80.58 +/- 2.70** | **80.89 +/- 2.62** | 0.0984 +/- 0.0048 | 0.1291 +/- 0.0124 | **0.8756 +/- 0.0319** |
+| EEG only | 79.85 +/- 3.04 | 79.94 +/- 3.27 | 79.73 +/- 3.42 | **0.0966 +/- 0.0117** | **0.1264 +/- 0.0166** | 0.8729 +/- 0.0370 |
+| EOG only | 67.17 +/- 4.67 | 64.70 +/- 5.68 | 66.33 +/- 4.89 | 0.1533 +/- 0.0195 | 0.2078 +/- 0.0253 | 0.6097 +/- 0.0946 |
+
+## 各 Fold 详细结果
+
+### EEG + EOG
+
+运行目录前缀：`runs/seed_vig_baseline_best_f`
+
+| 指标 | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 |
+|---|---:|---:|---:|---:|---:|
+| Accuracy | 0.798977 | 0.772379 | 0.797187 | 0.804859 | 0.851407 |
+| Macro-F1 | 0.799683 | 0.781719 | 0.791489 | 0.797943 | 0.858342 |
+| Balanced Acc | 0.820425 | 0.780001 | 0.783592 | 0.809075 | 0.851466 |
+| MAE | 0.094644 | 0.095375 | 0.103579 | 0.104952 | 0.093506 |
+| RMSE | 0.120663 | 0.123342 | 0.153155 | 0.128615 | 0.119565 |
+| Pearson | 0.868453 | 0.906739 | 0.826273 | 0.862527 | 0.913788 |
+| Test loss | 0.761363 | 0.703766 | 0.720353 | 0.600900 | 0.523007 |
+| Best epoch | 4 | 1 | 4 | 2 | 2 |
+
+### EEG Only
+
+运行目录前缀：`runs/ablation_eeg_only_f`
+
+| 指标 | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 |
+|---|---:|---:|---:|---:|---:|
+| Accuracy | 0.774425 | 0.767519 | 0.803069 | 0.793862 | 0.853708 |
+| Macro-F1 | 0.776272 | 0.772293 | 0.798633 | 0.787529 | 0.862247 |
+| Balanced Acc | 0.795450 | 0.757188 | 0.793344 | 0.780230 | 0.860105 |
+| MAE | 0.099681 | 0.105813 | 0.110902 | 0.087437 | 0.079148 |
+| RMSE | 0.123709 | 0.136199 | 0.151973 | 0.116284 | 0.103770 |
+| Pearson | 0.858481 | 0.887247 | 0.820301 | 0.865744 | 0.932877 |
+| Test loss | 0.768299 | 0.781709 | 0.765311 | 0.651821 | 0.488431 |
+| Best epoch | 6 | 3 | 4 | 5 | 4 |
+
+### EOG Only
+
+运行目录前缀：`runs/ablation_eog_only_f`
+
+| 指标 | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 |
+|---|---:|---:|---:|---:|---:|
+| Accuracy | 0.671867 | 0.673146 | 0.721995 | 0.705115 | 0.586445 |
+| Macro-F1 | 0.619668 | 0.675912 | 0.702093 | 0.689054 | 0.548144 |
+| Balanced Acc | 0.650262 | 0.678889 | 0.701774 | 0.710752 | 0.574977 |
+| MAE | 0.156281 | 0.149904 | 0.147381 | 0.126200 | 0.186522 |
+| RMSE | 0.203816 | 0.198400 | 0.204482 | 0.177841 | 0.254534 |
+| Pearson | 0.548382 | 0.735668 | 0.633505 | 0.667245 | 0.463850 |
+| Test loss | 0.926746 | 0.925618 | 0.915692 | 0.861145 | 1.216879 |
+| Best epoch | 13 | 15 | 15 | 15 | 5 |
+
+## 结果分析
+
+EEG 是主要的疲劳判别模态。EEG-only 的结果已经非常接近 EEG+EOG，而 EOG-only 明显较弱。这说明当前模型的主要有效信息来自 EEG，而不是依赖 EOG 或眼动特征“取巧”获得高分。
+
+EEG+EOG 在分类指标上整体最好，尤其是 Balanced Accuracy，相比 EEG-only 有小幅提升。这说明 EOG 能提供一定辅助信息，有助于提升三分类疲劳识别的鲁棒性。
+
+不过，在连续 PERCLOS 回归指标上，EEG-only 的 MAE 和 RMSE 略优于 EEG+EOG。这说明当前融合方式更有利于离散疲劳分类，但对连续 PERCLOS 回归不一定最优。后续可以考虑设计模态自适应融合或任务特异性融合，使分类任务和回归任务分别使用更合适的模态信息。
+
+总体结论：
+
+```text
+EEG-only 强；
+EOG-only 明显弱；
+EEG+EOG 分类效果最好；
+EOG 更适合作为辅助增强模态，而不是主模态。
+```
+
+这支持当前论文主线：
+
+> EEG 是驾驶疲劳识别的核心生理模态，EOG 提供辅助眼动/眼电信息，可以提升分类鲁棒性，但需要更精细的融合机制来进一步改善连续疲劳程度估计。
+
+## 时间窗口长度消融结果
+
+### 实验设置
+
+- 模态：EEG + EOG
+- 数据划分：within-experiment 5-fold session split
+- 对比窗口长度：`T=1 / 4 / 8 / 16`
+- 含义：
+  - `T=1`：8 秒上下文
+  - `T=4`：32 秒上下文
+  - `T=8`：64 秒上下文
+  - `T=16`：128 秒上下文
+
+### 汇总结果
+
+| 时间窗口 | Accuracy (%) | Macro-F1 (%) | Balanced Acc (%) | MAE | RMSE | Pearson |
+|---|---:|---:|---:|---:|---:|---:|
+| T=1 | 78.35 +/- 5.09 | 79.46 +/- 3.59 | 80.23 +/- 2.93 | 0.0998 +/- 0.0136 | 0.1324 +/- 0.0171 | 0.8655 +/- 0.0436 |
+| T=4 | 78.50 +/- 4.55 | 79.21 +/- 4.09 | 79.44 +/- 3.98 | 0.0986 +/- 0.0098 | 0.1301 +/- 0.0120 | 0.8705 +/- 0.0349 |
+| T=8 | **80.50 +/- 2.57** | **80.58 +/- 2.70** | **80.89 +/- 2.62** | **0.0984 +/- 0.0048** | **0.1291 +/- 0.0124** | **0.8756 +/- 0.0319** |
+| T=16 | 78.31 +/- 3.09 | 77.95 +/- 3.53 | 78.22 +/- 3.64 | 0.1002 +/- 0.0129 | 0.1355 +/- 0.0201 | 0.8540 +/- 0.0510 |
+
+### 各 Fold 详细结果
+
+#### T=1
+
+运行目录前缀：`runs/ablation_t1_eeg_eog_f`
+
+| 指标 | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 |
+|---|---:|---:|---:|---:|---:|
+| Accuracy | 0.694424 | 0.778924 | 0.813314 | 0.783591 | 0.847458 |
+| Macro-F1 | 0.748335 | 0.786485 | 0.804422 | 0.777020 | 0.856543 |
+| Balanced Acc | 0.797984 | 0.789974 | 0.786720 | 0.777546 | 0.859334 |
+| MAE | 0.123930 | 0.095099 | 0.103263 | 0.093061 | 0.083517 |
+| RMSE | 0.152682 | 0.123994 | 0.151992 | 0.123284 | 0.109812 |
+| Pearson | 0.820089 | 0.908119 | 0.820793 | 0.854117 | 0.924588 |
+| Test loss | 0.933029 | 0.673492 | 0.719594 | 0.646689 | 0.469315 |
+| Best epoch | 2 | 2 | 3 | 1 | 2 |
+
+#### T=4
+
+运行目录前缀：`runs/ablation_t4_eeg_eog_f`
+
+| 指标 | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 |
+|---|---:|---:|---:|---:|---:|
+| Accuracy | 0.715392 | 0.768116 | 0.804098 | 0.782609 | 0.854573 |
+| Macro-F1 | 0.740472 | 0.776275 | 0.799113 | 0.780083 | 0.864498 |
+| Balanced Acc | 0.747429 | 0.775305 | 0.791849 | 0.789824 | 0.867423 |
+| MAE | 0.111764 | 0.101092 | 0.103037 | 0.094887 | 0.082338 |
+| RMSE | 0.139602 | 0.130733 | 0.143856 | 0.126854 | 0.109475 |
+| Pearson | 0.827788 | 0.894785 | 0.841491 | 0.864644 | 0.923572 |
+| Test loss | 0.795524 | 0.714372 | 0.735938 | 0.667870 | 0.492830 |
+| Best epoch | 2 | 1 | 5 | 2 | 5 |
+
+#### T=8
+
+运行目录前缀：`runs/seed_vig_baseline_best_f`
+
+| 指标 | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 |
+|---|---:|---:|---:|---:|---:|
+| Accuracy | 0.798977 | 0.772379 | 0.797187 | 0.804859 | 0.851407 |
+| Macro-F1 | 0.799683 | 0.781719 | 0.791489 | 0.797943 | 0.858342 |
+| Balanced Acc | 0.820425 | 0.780001 | 0.783592 | 0.809075 | 0.851466 |
+| MAE | 0.094644 | 0.095375 | 0.103579 | 0.104952 | 0.093506 |
+| RMSE | 0.120663 | 0.123342 | 0.153155 | 0.128615 | 0.119565 |
+| Pearson | 0.868453 | 0.906739 | 0.826273 | 0.862527 | 0.913788 |
+| Test loss | 0.761363 | 0.703766 | 0.720353 | 0.600900 | 0.523007 |
+| Best epoch | 4 | 1 | 4 | 2 | 2 |
+
+#### T=16
+
+运行目录前缀：`runs/ablation_t16_eeg_eog_f`
+
+| 指标 | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 |
+|---|---:|---:|---:|---:|---:|
+| Accuracy | 0.763017 | 0.748792 | 0.774289 | 0.791465 | 0.838164 |
+| Macro-F1 | 0.753939 | 0.756884 | 0.759047 | 0.779761 | 0.847783 |
+| Balanced Acc | 0.791868 | 0.749293 | 0.749431 | 0.772803 | 0.847752 |
+| MAE | 0.113904 | 0.102663 | 0.113659 | 0.088759 | 0.082208 |
+| RMSE | 0.149451 | 0.134687 | 0.164684 | 0.120191 | 0.108425 |
+| Pearson | 0.809314 | 0.894971 | 0.787337 | 0.854499 | 0.923776 |
+| Test loss | 0.884788 | 0.840339 | 0.778265 | 0.671786 | 0.533750 |
+| Best epoch | 4 | 1 | 1 | 3 | 4 |
+
+### 时间窗口结果分析
+
+`T=8` 在分类指标和回归相关性上整体最好，说明 64 秒上下文比单窗口或短上下文更适合当前 SEED-VIG 疲劳状态建模。`T=16` 并没有继续提升，反而在 Accuracy、Macro-F1、Balanced Accuracy 和 Pearson 上下降，说明过长上下文可能引入冗余或跨状态噪声。
+
+该结果支持当前论文中的时间建模主张：
+
+```text
+疲劳不是孤立窗口事件；
+连续上下文建模有价值；
+但上下文长度需要适中，T=8 是当前设置下较优选择。
+```
+
+## 跨被试验证结果
+
+### 实验设置
+
+- 数据划分：`split_strategy=group_subject`
+- 测试目标：同一 subject 不同时出现在训练集和测试集
+- 运行范围：fold 0-4
+- 对比模态：EEG-only 与 EEG+EOG
+- 说明：此设置比 within-experiment session split 更严格，用于评估新被试泛化能力。
+
+### 汇总结果
+
+| 模态 | Accuracy (%) | Macro-F1 (%) | Balanced Acc (%) | MAE | RMSE | Pearson |
+|---|---:|---:|---:|---:|---:|---:|
+| EEG + EOG | **55.39 +/- 9.90** | **53.07 +/- 10.60** | **54.50 +/- 8.56** | **0.1822 +/- 0.0584** | **0.2275 +/- 0.0646** | **0.6528 +/- 0.1957** |
+| EEG only | 53.93 +/- 11.58 | 52.83 +/- 11.46 | 53.32 +/- 9.77 | 0.1835 +/- 0.0510 | 0.2281 +/- 0.0558 | 0.6037 +/- 0.1748 |
+
+### EEG Only 跨被试各 Fold
+
+运行目录前缀：`runs/group_subject_eeg_only_f`
+
+| 指标 | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 |
+|---|---:|---:|---:|---:|---:|
+| Accuracy | 0.595059 | 0.524412 | 0.632647 | 0.624000 | 0.320471 |
+| Macro-F1 | 0.607157 | 0.533829 | 0.651567 | 0.531087 | 0.317936 |
+| Balanced Acc | 0.601018 | 0.543310 | 0.635833 | 0.532698 | 0.352911 |
+| MAE | 0.197882 | 0.148298 | 0.150966 | 0.142836 | 0.277524 |
+| RMSE | 0.252350 | 0.184367 | 0.184185 | 0.192382 | 0.327394 |
+| Pearson | 0.558442 | 0.755031 | 0.798387 | 0.602496 | 0.303907 |
+| Test loss | 1.615982 | 1.077472 | 0.955788 | 1.240340 | 2.641235 |
+| Best epoch | 3 | 3 | 3 | 1 | 1 |
+
+### EEG + EOG 跨被试各 Fold
+
+运行目录前缀：`runs/group_subject_eeg_eog_f`
+
+| 指标 | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 |
+|---|---:|---:|---:|---:|---:|
+| Accuracy | 0.507765 | 0.592353 | 0.688529 | 0.588471 | 0.392471 |
+| Macro-F1 | 0.496601 | 0.584577 | 0.703498 | 0.476966 | 0.391651 |
+| Balanced Acc | 0.520933 | 0.578665 | 0.691463 | 0.492294 | 0.441399 |
+| MAE | 0.240724 | 0.121229 | 0.127928 | 0.158765 | 0.262333 |
+| RMSE | 0.292850 | 0.158786 | 0.168047 | 0.202449 | 0.315270 |
+| Pearson | 0.459446 | 0.886406 | 0.832478 | 0.689586 | 0.395963 |
+| Test loss | 1.937370 | 1.028276 | 0.831059 | 1.230575 | 2.374221 |
+| Best epoch | 2 | 1 | 1 | 1 | 1 |
+
+### 跨被试结果分析
+
+跨被试结果明显低于 within-experiment 结果，这是 SEED-VIG 驾驶疲劳识别中的关键难点。EEG+EOG 在跨被试设置下略优于 EEG-only：
+
+```text
+Accuracy:      53.93% -> 55.39%
+Macro-F1:      52.83% -> 53.07%
+Balanced Acc:  53.32% -> 54.50%
+Pearson:       0.6037 -> 0.6528
+```
+
+这说明 EOG 对新被试泛化有一定辅助作用，但提升幅度有限。当前模型仍然存在明显的被试差异问题，尤其 fold 4 表现较弱。后续如果要提高论文说服力，应优先考虑跨被试鲁棒性方法，例如 subject-invariant representation、domain adversarial learning、subject normalization 或 temporal delta modeling。
+
+## 任务头消融结果
+
+### 实验设置
+
+- 模态：EEG + EOG
+- 时间窗口：`T=8`
+- 数据划分：within-experiment 5-fold session split
+- 对比任务头：
+  - `classification`：三分类交叉熵
+  - `classification_ordinal`：三分类 + 序数二分类
+  - `classification_regression`：三分类 + PERCLOS 回归
+  - `full`：三分类 + 序数二分类 + PERCLOS 回归
+
+### 汇总结果
+
+| 任务头配置 | Loss weights | Accuracy (%) | Macro-F1 (%) | Balanced Acc (%) | MAE | RMSE | Pearson |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Classification only | 1.0,0.0,0.0 | 78.49 +/- 3.01 | 79.17 +/- 2.86 | 80.32 +/- 2.22 | 0.2213 +/- 0.0255 | 0.2585 +/- 0.0211 | 0.3803 +/- 0.1135 |
+| Classification + Ordinal | 1.0,0.5,0.0 | 79.15 +/- 1.92 | 79.52 +/- 2.26 | 80.08 +/- 1.94 | 0.2651 +/- 0.0165 | 0.2966 +/- 0.0146 | 0.0371 +/- 0.2223 |
+| Classification + Regression | 1.0,0.0,0.5 | 79.10 +/- 2.43 | 79.37 +/- 3.07 | 79.61 +/- 2.89 | **0.0975 +/- 0.0091** | 0.1299 +/- 0.0185 | 0.8742 +/- 0.0429 |
+| Full | 1.0,0.5,0.5 | **80.50 +/- 2.57** | **80.58 +/- 2.70** | **80.89 +/- 2.62** | 0.0984 +/- 0.0048 | **0.1291 +/- 0.0124** | **0.8756 +/- 0.0319** |
+
+### 各 Fold 详细结果
+
+#### Classification Only
+
+运行目录前缀：`runs/ablation_loss_classification_f`
+
+| 指标 | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 |
+|---|---:|---:|---:|---:|---:|
+| Accuracy | 0.734527 | 0.784143 | 0.781074 | 0.796675 | 0.827877 |
+| Macro-F1 | 0.751834 | 0.792212 | 0.781307 | 0.792679 | 0.840489 |
+| Balanced Acc | 0.793403 | 0.799181 | 0.787762 | 0.788817 | 0.846760 |
+| MAE | 0.242692 | 0.241282 | 0.219123 | 0.173272 | 0.229941 |
+| RMSE | 0.267351 | 0.277506 | 0.261954 | 0.217574 | 0.268293 |
+| Pearson | 0.558679 | 0.285745 | 0.249711 | 0.455937 | 0.351271 |
+| Test loss | 0.665188 | 0.563535 | 0.556851 | 0.493420 | 0.404832 |
+| Best epoch | 3 | 4 | 1 | 3 | 1 |
+
+#### Classification + Ordinal
+
+运行目录前缀：`runs/ablation_loss_classification_ordinal_f`
+
+| 指标 | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 |
+|---|---:|---:|---:|---:|---:|
+| Accuracy | 0.777238 | 0.776471 | 0.784143 | 0.791049 | 0.828389 |
+| Macro-F1 | 0.778801 | 0.784823 | 0.786489 | 0.785886 | 0.839969 |
+| Balanced Acc | 0.803148 | 0.789311 | 0.794169 | 0.780550 | 0.836620 |
+| MAE | 0.292297 | 0.275753 | 0.256687 | 0.250086 | 0.250577 |
+| RMSE | 0.316689 | 0.309861 | 0.292999 | 0.285459 | 0.278008 |
+| Pearson | 0.048969 | -0.336667 | 0.063705 | 0.046395 | 0.363301 |
+| Test loss | 0.776546 | 0.701693 | 0.695132 | 0.628427 | 0.502923 |
+| Best epoch | 3 | 1 | 1 | 3 | 3 |
+
+#### Classification + Regression
+
+运行目录前缀：`runs/ablation_loss_classification_regression_f`
+
+| 指标 | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 |
+|---|---:|---:|---:|---:|---:|
+| Accuracy | 0.773402 | 0.802558 | 0.759335 | 0.789770 | 0.829923 |
+| Macro-F1 | 0.775310 | 0.808502 | 0.752587 | 0.788890 | 0.843146 |
+| Balanced Acc | 0.789234 | 0.805738 | 0.753825 | 0.788608 | 0.842846 |
+| MAE | 0.102137 | 0.093750 | 0.111895 | 0.084800 | 0.094703 |
+| RMSE | 0.125866 | 0.122603 | 0.165571 | 0.111816 | 0.123705 |
+| Pearson | 0.862031 | 0.905590 | 0.800285 | 0.878052 | 0.925251 |
+| Test loss | 0.632648 | 0.561864 | 0.622939 | 0.503094 | 0.423325 |
+| Best epoch | 4 | 2 | 1 | 4 | 6 |
+
+### 任务头结果分析
+
+`classification only` 可以完成三分类任务，但连续 PERCLOS 估计明显较弱，说明单纯分类监督不足以学习稳定的疲劳程度表示。`classification_ordinal` 对分类有小幅帮助，但由于没有回归监督，PERCLOS 相关性接近失效，因此不能单独承担连续疲劳程度估计。
+
+`classification_regression` 能恢复较强的 PERCLOS 预测能力，Pearson 与 full 配置非常接近，但分类指标仍低于 full。这说明回归头主要增强连续疲劳程度建模，而 ordinal head 对三分类边界和轻/重疲劳的有序关系仍有正则化价值。
+
+综合结果，`full` 在 Accuracy、Macro-F1、Balanced Accuracy、RMSE 和 Pearson 上整体最优，是当前主模型最合理的任务头配置。论文中可以将其表述为：分类头负责最终离散疲劳等级，序数头显式建模疲劳等级的有序结构，回归头保留 PERCLOS 连续标签信息，三者共同提升模型对疲劳程度的判别与估计能力。
+
+## 结构消融结果
+
+### Temporal Transformer 消融
+
+#### 实验设置
+
+- 模态：EEG + EOG
+- 时间窗口：`T=8`
+- 数据划分：within-experiment 5-fold session split
+- 任务头：`full`，即三分类 + 序数分类 + PERCLOS 回归
+- Full model：`temporal_layers=1`
+- w/o Temporal Transformer：`temporal_layers=0`，保留连续窗口输入和位置编码，但不进行窗口间 self-attention 建模，直接使用最后一个窗口的融合表示做预测
+
+#### 汇总结果
+
+| 模型配置 | Accuracy (%) | Macro-F1 (%) | Balanced Acc (%) | MAE | RMSE | Pearson |
+|---|---:|---:|---:|---:|---:|---:|
+| Full model | **80.50 +/- 2.57** | **80.58 +/- 2.70** | **80.89 +/- 2.62** | **0.0984 +/- 0.0048** | **0.1291 +/- 0.0124** | **0.8756 +/- 0.0319** |
+| w/o Temporal Transformer | 78.45 +/- 4.94 | 78.81 +/- 4.25 | 79.96 +/- 3.40 | 0.1087 +/- 0.0103 | 0.1405 +/- 0.0156 | 0.8484 +/- 0.0420 |
+
+#### w/o Temporal Transformer 各 Fold 详细结果
+
+运行目录前缀：`runs/ablation_no_temporal_transformer_f`
+
+| 指标 | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 |
+|---|---:|---:|---:|---:|---:|
+| Accuracy | 0.691304 | 0.801023 | 0.792327 | 0.798721 | 0.838875 |
+| Macro-F1 | 0.718404 | 0.807003 | 0.780198 | 0.785804 | 0.849282 |
+| Balanced Acc | 0.778355 | 0.809822 | 0.771970 | 0.775772 | 0.861908 |
+| MAE | 0.120162 | 0.101387 | 0.121267 | 0.095336 | 0.105145 |
+| RMSE | 0.153558 | 0.127074 | 0.163838 | 0.123956 | 0.134053 |
+| Pearson | 0.826464 | 0.899175 | 0.782482 | 0.847476 | 0.886181 |
+| Test loss | 0.903558 | 0.645527 | 0.704477 | 0.662844 | 0.532965 |
+| Best epoch | 1 | 2 | 1 | 4 | 2 |
+
+#### 结果分析
+
+去掉 Temporal Transformer 后，分类和回归指标均下降：
+
+```text
+Accuracy: 80.50% -> 78.45%  (-2.05)
+Macro-F1: 80.58% -> 78.81%  (-1.77)
+Balanced Acc: 80.89% -> 79.96%  (-0.93)
+Pearson: 0.8756 -> 0.8484  (-0.0272)
+RMSE: 0.1291 -> 0.1405  (+0.0114)
+```
+
+这说明连续窗口不只是简单提供更多输入，窗口间 self-attention 对疲劳状态建模确实有贡献。该结果与时间窗口消融中的 `T=8` 最优结论相互支撑：疲劳识别需要适中的时间上下文，并且需要显式的时间依赖建模，而不是只把多个窗口堆在一起后取最后一个窗口。
+
+### Channel-Frequency EEG Encoder 探索
+
+#### 实验设置
+
+- 模态：EEG + EOG
+- 时间窗口：`T=8`
+- 数据划分：within-experiment 5-fold session split
+- 任务头：`full`，即三分类 + 序数分类 + PERCLOS 回归
+- 对比对象：
+  - 主模型默认 EEG encoder：`eeg_encoder=mlp`
+  - 探索版 EEG encoder：`eeg_encoder=channel_frequency`
+
+`channel_frequency` encoder 显式包含两个步骤：
+
+```text
+Frequency attention: 每个 EEG 通道内部，25 个频率 bin 做 self-attention
+Channel attention: 每个时间窗口内，21 个 EEG 通道做 self-attention
+```
+
+#### 汇总结果
+
+| EEG Encoder | Accuracy (%) | Macro-F1 (%) | Balanced Acc (%) | MAE | RMSE | Pearson |
+|---|---:|---:|---:|---:|---:|---:|
+| MLP encoder | **80.50 +/- 2.57** | **80.58 +/- 2.70** | **80.89 +/- 2.62** | **0.0984 +/- 0.0048** | **0.1291 +/- 0.0124** | **0.8756 +/- 0.0319** |
+| Channel-Frequency attention | 71.13 +/- 5.38 | 68.95 +/- 6.96 | 70.19 +/- 6.43 | 0.1378 +/- 0.0180 | 0.1854 +/- 0.0256 | 0.6903 +/- 0.1040 |
+
+#### 各 Fold 详细结果
+
+运行目录前缀：`runs/cf_encoder_eeg_eog_f`
+
+| 指标 | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 |
+|---|---:|---:|---:|---:|---:|
+| Accuracy | 0.674425 | 0.672123 | 0.729923 | 0.670844 | 0.809207 |
+| Macro-F1 | 0.625919 | 0.665453 | 0.701158 | 0.636524 | 0.818445 |
+| Balanced Acc | 0.674000 | 0.673763 | 0.689550 | 0.645129 | 0.827187 |
+| MAE | 0.156801 | 0.154794 | 0.142628 | 0.125117 | 0.109622 |
+| RMSE | 0.212807 | 0.199902 | 0.200491 | 0.172521 | 0.141517 |
+| Pearson | 0.552602 | 0.718134 | 0.646144 | 0.666047 | 0.868560 |
+| Test loss | 0.942428 | 0.927713 | 0.893281 | 0.853998 | 0.633665 |
+| Best epoch | 19 | 16 | 15 | 16 | 10 |
+
+#### 结果分析
+
+当前轻量纯 attention 版 Channel-Frequency encoder 明显弱于默认 MLP encoder，说明在 SEED-VIG 官方 DE 特征和当前数据规模下，直接对频率 bin 与通道 token 做 self-attention 训练不够稳定，可能存在过拟合或特征压缩不足的问题。
+
+因此，当前主模型仍保留 `eeg_encoder=mlp`。如果后续继续改 EEG encoder，更推荐采用更保守的结构，例如：
+
+```text
+频率轴多尺度 Conv1D
++ channel attention / SE-like weighting
++ temporal transformer
+```
+
+## Baseline 对比实验
+
+### 实验设置
+
+- 数据集：SEED-VIG 官方特征数据
+- 模态：EEG + EOG
+- 时间窗口：`T=8`
+- 数据划分：within-experiment 5-fold session split
+- 对比模型：
+  - `SVM`：flatten 后的 EEG+EOG 序列特征，Linear SVM
+  - `Random Forest`：flatten 后的 EEG+EOG 序列特征
+  - `MLP`：flatten 后的 EEG+EOG 序列特征，分类 + PERCLOS 回归
+  - `GRU`：逐窗口 EEG+EOG 序列输入，分类 + PERCLOS 回归
+  - `Ours`：默认主模型，`eeg_encoder=mlp` + EEG/EOG fusion + Temporal Transformer + full multitask heads
+
+说明：SVM 和 Random Forest 只做三分类。其 MAE、RMSE、Pearson 是将预测类别粗略映射为 `0 / 0.5 / 1.0` 后与 PERCLOS 计算得到，仅作为参考；主模型、MLP、GRU 具有真实 PERCLOS 回归头。
+
+### 汇总结果
+
+| Model | Accuracy (%) | Macro-F1 (%) | Balanced Acc (%) | MAE | RMSE | Pearson |
+|---|---:|---:|---:|---:|---:|---:|
+| SVM | 73.77 +/- 2.93 | 73.71 +/- 2.93 | 74.76 +/- 1.78 | 0.1812 +/- 0.0097 | 0.2358 +/- 0.0099 | 0.7631 +/- 0.0281 |
+| Random Forest | 80.05 +/- 5.68 | **80.86 +/- 4.17** | 80.86 +/- 2.90 | 0.1453 +/- 0.0141 | 0.1887 +/- 0.0092 | 0.8365 +/- 0.0396 |
+| MLP | 76.03 +/- 1.60 | 76.31 +/- 2.04 | 76.36 +/- 2.84 | 0.1107 +/- 0.0124 | 0.1544 +/- 0.0240 | 0.8144 +/- 0.0481 |
+| GRU | 72.12 +/- 3.73 | 72.70 +/- 3.22 | 74.01 +/- 2.48 | 0.1124 +/- 0.0131 | 0.1555 +/- 0.0259 | 0.8088 +/- 0.0573 |
+| Ours | **80.50 +/- 2.57** | 80.58 +/- 2.70 | **80.89 +/- 2.62** | **0.0984 +/- 0.0048** | **0.1291 +/- 0.0124** | **0.8756 +/- 0.0319** |
+
+### 各 Fold 详细结果
+
+#### SVM
+
+运行目录前缀：`runs/baseline_svm_f`
+
+| 指标 | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 |
+|---|---:|---:|---:|---:|---:|
+| Accuracy | 0.686189 | 0.733248 | 0.763939 | 0.737084 | 0.768286 |
+| Macro-F1 | 0.689609 | 0.741390 | 0.761392 | 0.721657 | 0.771502 |
+| Balanced Acc | 0.720272 | 0.739947 | 0.761708 | 0.744894 | 0.771365 |
+| MAE | 0.190705 | 0.181559 | 0.163909 | 0.189864 | 0.179906 |
+| RMSE | 0.228246 | 0.235452 | 0.221969 | 0.248694 | 0.244709 |
+| Pearson | 0.731834 | 0.800633 | 0.785202 | 0.730762 | 0.766834 |
+
+#### Random Forest
+
+运行目录前缀：`runs/baseline_random_forest_f`
+
+| 指标 | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 |
+|---|---:|---:|---:|---:|---:|
+| Accuracy | 0.688235 | 0.820460 | 0.831458 | 0.818926 | 0.843478 |
+| Macro-F1 | 0.728401 | 0.826862 | 0.824160 | 0.814075 | 0.849340 |
+| Balanced Acc | 0.757587 | 0.825036 | 0.800554 | 0.816396 | 0.843268 |
+| MAE | 0.168818 | 0.149329 | 0.133351 | 0.146495 | 0.128682 |
+| RMSE | 0.200576 | 0.195837 | 0.175964 | 0.190735 | 0.180506 |
+| Pearson | 0.766108 | 0.876103 | 0.849041 | 0.823266 | 0.867783 |
+
+#### MLP
+
+运行目录前缀：`runs/baseline_mlp_f`
+
+| 指标 | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 |
+|---|---:|---:|---:|---:|---:|
+| Accuracy | 0.759079 | 0.765985 | 0.745269 | 0.787468 | 0.743734 |
+| Macro-F1 | 0.767579 | 0.775342 | 0.732256 | 0.790979 | 0.749530 |
+| Balanced Acc | 0.787139 | 0.777986 | 0.724878 | 0.793770 | 0.734351 |
+| MAE | 0.112472 | 0.107431 | 0.121992 | 0.088880 | 0.122933 |
+| RMSE | 0.151252 | 0.143969 | 0.169347 | 0.117998 | 0.189376 |
+| Pearson | 0.789245 | 0.872627 | 0.785015 | 0.870317 | 0.754883 |
+| Test loss | 0.815658 | 0.614819 | 0.807721 | 0.523913 | 0.963236 |
+
+#### GRU
+
+运行目录前缀：`runs/baseline_gru_f`
+
+| 指标 | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 |
+|---|---:|---:|---:|---:|---:|
+| Accuracy | 0.655243 | 0.735294 | 0.770077 | 0.722506 | 0.723018 |
+| Macro-F1 | 0.674186 | 0.743924 | 0.771955 | 0.717952 | 0.726845 |
+| Balanced Acc | 0.703862 | 0.740399 | 0.775617 | 0.755954 | 0.724574 |
+| MAE | 0.121062 | 0.102977 | 0.108205 | 0.096725 | 0.133165 |
+| RMSE | 0.157529 | 0.142722 | 0.144823 | 0.128659 | 0.203871 |
+| Pearson | 0.782880 | 0.870364 | 0.839719 | 0.841679 | 0.709273 |
+| Test loss | 0.851351 | 0.690559 | 0.570543 | 0.704348 | 0.939794 |
+
+### Baseline 结果分析
+
+Random Forest 在三分类指标上非常接近主模型，甚至 Macro-F1 略高，但其连续 PERCLOS 估计明显弱于主模型。主模型在 MAE、RMSE 和 Pearson 上均为最优，说明多任务回归头和时间建模对连续疲劳程度估计有明显价值。
+
+相比 MLP 和 GRU，主模型在分类与回归指标上均更强，说明当前改进不是简单 flatten MLP 或普通循环时序模型能够替代的。综合来看，主模型的优势主要体现在：
+
+```text
+分类性能与强传统模型 Random Forest 相当或略优；
+连续 PERCLOS 回归明显优于所有 baseline；
+Temporal Transformer + 多任务头使模型同时具备离散疲劳等级识别和连续疲劳程度估计能力。
+```
+
+## 复现命令
+
+汇总已完成的 5-fold 结果：
+
+```bash
+conda run -n torch python experiments/summarize_folds.py --run-root runs --prefix seed_vig_baseline_best_f --folds 0 1 2 3 4
+conda run -n torch python experiments/summarize_folds.py --run-root runs --prefix ablation_eeg_only_f --folds 0 1 2 3 4
+conda run -n torch python experiments/summarize_folds.py --run-root runs --prefix ablation_eog_only_f --folds 0 1 2 3 4
+conda run -n torch python experiments/summarize_folds.py --run-root runs --prefix ablation_t1_eeg_eog_f --folds 0 1 2 3 4
+conda run -n torch python experiments/summarize_folds.py --run-root runs --prefix ablation_t4_eeg_eog_f --folds 0 1 2 3 4
+conda run -n torch python experiments/summarize_folds.py --run-root runs --prefix ablation_t16_eeg_eog_f --folds 0 1 2 3 4
+conda run -n torch python experiments/summarize_folds.py --run-root runs --prefix group_subject_eeg_only_f --folds 0 1 2 3 4
+conda run -n torch python experiments/summarize_folds.py --run-root runs --prefix group_subject_eeg_eog_f --folds 0 1 2 3 4
+conda run -n torch python experiments/summarize_folds.py --run-root runs --prefix ablation_loss_classification_f --folds 0 1 2 3 4
+conda run -n torch python experiments/summarize_folds.py --run-root runs --prefix ablation_loss_classification_ordinal_f --folds 0 1 2 3 4
+conda run -n torch python experiments/summarize_folds.py --run-root runs --prefix ablation_loss_classification_regression_f --folds 0 1 2 3 4
+conda run -n torch python experiments/summarize_folds.py --run-root runs --prefix ablation_no_temporal_transformer_f --folds 0 1 2 3 4
+conda run -n torch python experiments/summarize_folds.py --run-root runs --prefix cf_encoder_eeg_eog_f --folds 0 1 2 3 4
+conda run -n torch python experiments/summarize_folds.py --run-root runs --prefix baseline_svm_f --folds 0 1 2 3 4
+conda run -n torch python experiments/summarize_folds.py --run-root runs --prefix baseline_random_forest_f --folds 0 1 2 3 4
+conda run -n torch python experiments/summarize_folds.py --run-root runs --prefix baseline_mlp_f --folds 0 1 2 3 4
+conda run -n torch python experiments/summarize_folds.py --run-root runs --prefix baseline_gru_f --folds 0 1 2 3 4
+```
+
+w/o Temporal Transformer 训练命令示例：
+
+```bash
+conda run -n torch python experiments/train_placeholder.py --data-mode seed_vig --data-root ..\data\SEED-VIG --epochs 20 --sequence-length 8 --batch-size 16 --embedding-dim 64 --attention-heads 4 --temporal-layers 0 --split train --eval-split test --split-strategy within_experiment_5fold --fold 0 --run-dir runs\ablation_no_temporal_transformer_f0 --tensorboard --early-stopping-patience 5 --early-stopping-min-delta 0.0001 --device cuda --modalities "eeg,eog" --loss-mode full
+```

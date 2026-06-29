@@ -16,9 +16,10 @@ from model.data_processing import (
     perclos_to_vigilance_class,
     summarize_seed_vig_dataset,
 )
-from model.flexible_network import ExtensibleHMSTENet
-from model.training_utils import apply_auxiliary_modality_dropout, multitask_loss
-from experiments.train_placeholder import run_placeholder_training, run_training
+from model.flexible_network import ChannelFrequencyEEGEncoder, ExtensibleHMSTENet
+from model.training_utils import apply_auxiliary_modality_dropout, multitask_loss, resolve_loss_weights
+from experiments.train_placeholder import _classification_metrics, run_placeholder_training, run_training
+from experiments.train_placeholder import parse_modalities
 
 
 DATA_ROOT = Path(__file__).resolve().parents[2] / "data" / "SEED-VIG"
@@ -146,6 +147,35 @@ class SeedVIGRealDatasetTests(unittest.TestCase):
         self.assertEqual(test_folds, {0})
         self.assertNotIn(0, train_folds)
 
+    def test_group_subject_train_and_test_splits_do_not_share_subjects(self):
+        train_dataset = SeedVIGFeatureSequenceDataset(
+            root_path=DATA_ROOT,
+            sequence_length=8,
+            split="train",
+            split_strategy="group_subject",
+            fold=0,
+        )
+        test_dataset = SeedVIGFeatureSequenceDataset(
+            root_path=DATA_ROOT,
+            sequence_length=8,
+            split="test",
+            split_strategy="group_subject",
+            fold=0,
+        )
+
+        train_subjects = {
+            train_dataset.file_pairs[item.experiment_index].subject_id
+            for item in train_dataset.sequence_index
+        }
+        test_subjects = {
+            test_dataset.file_pairs[item.experiment_index].subject_id
+            for item in test_dataset.sequence_index
+        }
+
+        self.assertTrue(test_subjects)
+        self.assertTrue(train_subjects)
+        self.assertFalse(train_subjects & test_subjects)
+
     def test_seed_vig_inspection_script_reports_dataset_summary(self):
         repo_root = Path(__file__).resolve().parents[1]
 
@@ -168,6 +198,21 @@ class SeedVIGRealDatasetTests(unittest.TestCase):
 
 
 class ExtensibleHMSTENetTests(unittest.TestCase):
+    def test_channel_frequency_eeg_encoder_returns_temporal_embeddings(self):
+        encoder = ChannelFrequencyEEGEncoder(
+            channels=21,
+            freq_bins=25,
+            embedding_dim=32,
+            attention_heads=4,
+        )
+        eeg = torch.randn(2, 4, 21, 25)
+
+        embeddings = encoder(eeg)
+
+        self.assertEqual(tuple(embeddings.shape), (2, 4, 32))
+        with self.assertRaises(ValueError):
+            encoder(torch.randn(2, 21, 25))
+
     def test_model_forward_returns_multitask_outputs_for_eeg_eog_batch(self):
         dataset = SyntheticSeedVIGSequenceDataset(
             subjects=1,
@@ -203,8 +248,83 @@ class ExtensibleHMSTENetTests(unittest.TestCase):
         self.assertIn("eeg", outputs["fusion_weights"])
         self.assertIn("eog", outputs["fusion_weights"])
 
+    def test_model_forward_supports_channel_frequency_eeg_encoder(self):
+        dataset = SyntheticSeedVIGSequenceDataset(
+            subjects=1,
+            windows_per_subject=5,
+            sequence_length=4,
+            seed=14,
+        )
+        sample = dataset[0]
+        model = ExtensibleHMSTENet(
+            eeg_channels=21,
+            eeg_freq_bins=25,
+            eog_features=36,
+            sequence_length=4,
+            embedding_dim=32,
+            temporal_layers=1,
+            attention_heads=4,
+            eeg_encoder="channel_frequency",
+        )
+
+        outputs = model(
+            {
+                "eeg": sample["modalities"]["eeg"].unsqueeze(0),
+                "eog": sample["modalities"]["eog"].unsqueeze(0),
+            },
+            modality_mask={
+                "eeg": sample["modality_mask"]["eeg"].unsqueeze(0),
+                "eog": sample["modality_mask"]["eog"].unsqueeze(0),
+            },
+        )
+
+        self.assertEqual(tuple(outputs["class_logits"].shape), (1, 3))
+        self.assertEqual(model.eeg_encoder_name, "channel_frequency")
+
+    def test_model_forward_supports_eog_only_ablation(self):
+        dataset = SyntheticSeedVIGSequenceDataset(
+            subjects=1,
+            windows_per_subject=5,
+            sequence_length=4,
+            seed=15,
+        )
+        sample = dataset[0]
+        model = ExtensibleHMSTENet(
+            eeg_channels=21,
+            eeg_freq_bins=25,
+            eog_features=36,
+            sequence_length=4,
+            embedding_dim=32,
+            temporal_layers=1,
+            attention_heads=4,
+        )
+
+        outputs = model(
+            {"eog": sample["modalities"]["eog"].unsqueeze(0)},
+            modality_mask={"eog": sample["modality_mask"]["eog"].unsqueeze(0)},
+        )
+
+        self.assertEqual(tuple(outputs["class_logits"].shape), (1, 3))
+        self.assertIn("eog", outputs["fusion_weights"])
+        self.assertNotIn("eeg", outputs["fusion_weights"])
+
 
 class TrainingUtilityTests(unittest.TestCase):
+    def test_classification_metrics_include_kappa_and_per_class_scores(self):
+        predictions = torch.tensor([0, 1, 1, 2, 2, 2])
+        targets = torch.tensor([0, 0, 1, 1, 2, 2])
+
+        metrics = _classification_metrics(predictions, targets, num_classes=3)
+
+        self.assertAlmostEqual(metrics["accuracy"], 4 / 6)
+        self.assertAlmostEqual(metrics["cohen_kappa"], 0.5)
+        self.assertAlmostEqual(metrics["class_0_precision"], 1.0)
+        self.assertAlmostEqual(metrics["class_0_recall"], 0.5)
+        self.assertAlmostEqual(metrics["class_1_precision"], 0.5)
+        self.assertAlmostEqual(metrics["class_1_recall"], 0.5)
+        self.assertAlmostEqual(metrics["class_2_precision"], 2 / 3)
+        self.assertAlmostEqual(metrics["class_2_recall"], 1.0)
+
     def test_auxiliary_modality_dropout_masks_eog_but_keeps_eeg_required(self):
         dataset = SyntheticSeedVIGSequenceDataset(
             subjects=1,
@@ -249,8 +369,59 @@ class TrainingUtilityTests(unittest.TestCase):
         self.assertIn("regression", components)
         self.assertIsNotNone(model.classifier.weight.grad)
 
+    def test_multitask_loss_modes_enable_expected_task_heads(self):
+        dataset = SyntheticSeedVIGSequenceDataset(
+            subjects=1,
+            windows_per_subject=6,
+            sequence_length=4,
+            seed=21,
+        )
+        batch = next(iter(DataLoader(dataset, batch_size=2)))
+        model = ExtensibleHMSTENet(
+            eeg_channels=21,
+            eeg_freq_bins=25,
+            eog_features=36,
+            sequence_length=4,
+            embedding_dim=32,
+            temporal_layers=1,
+            attention_heads=4,
+        )
+        outputs = model(batch["modalities"], modality_mask=batch["modality_mask"])
+
+        classification_loss, classification_components = multitask_loss(
+            outputs,
+            batch["targets"],
+            loss_mode="classification",
+        )
+        full_loss, full_components = multitask_loss(
+            outputs,
+            batch["targets"],
+            loss_mode="full",
+        )
+
+        self.assertEqual(resolve_loss_weights("classification"), (1.0, 0.0, 0.0))
+        self.assertEqual(resolve_loss_weights("classification_ordinal"), (1.0, 0.5, 0.0))
+        self.assertEqual(resolve_loss_weights("classification_regression"), (1.0, 0.0, 0.5))
+        self.assertEqual(resolve_loss_weights("full"), (1.0, 0.5, 0.5))
+        self.assertAlmostEqual(
+            float(classification_loss.detach()),
+            float(classification_components["classification"]),
+            places=6,
+        )
+        self.assertGreater(float(full_loss.detach()), float(classification_loss.detach()))
+        self.assertIn("ordinal", full_components)
+        with self.assertRaises(ValueError):
+            resolve_loss_weights("unknown")
+
 
 class PlaceholderTrainingScriptTests(unittest.TestCase):
+    def test_parse_modalities_accepts_comma_separated_ablation_modes(self):
+        self.assertEqual(parse_modalities("eeg"), ("eeg",))
+        self.assertEqual(parse_modalities("eog"), ("eog",))
+        self.assertEqual(parse_modalities("eeg,eog"), ("eeg", "eog"))
+        with self.assertRaises(ValueError):
+            parse_modalities("ecg")
+
     def test_placeholder_training_runs_one_epoch_on_synthetic_data(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             metrics = run_placeholder_training(
@@ -357,6 +528,100 @@ class PlaceholderTrainingScriptTests(unittest.TestCase):
             self.assertIn("best_epoch", metrics)
             self.assertAlmostEqual(metrics["test_loss"], metrics["best_loss"], places=6)
 
+    def test_training_runs_eog_only_ablation_on_real_data_subset(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            metrics = run_training(
+                data_mode="seed_vig",
+                data_root=DATA_ROOT,
+                epochs=1,
+                sequence_length=4,
+                batch_size=2,
+                embedding_dim=16,
+                attention_heads=4,
+                max_batches=1,
+                eval_max_batches=1,
+                split="train",
+                eval_split="test",
+                fold=0,
+                enabled_modalities=("eog",),
+                run_dir=Path(temp_dir) / "seed_vig_eog",
+                seed=43,
+            )
+
+        self.assertIn("test_accuracy", metrics)
+        self.assertEqual(metrics["modalities"], "eog")
+
+    def test_training_runs_classification_only_loss_ablation_on_real_data_subset(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            metrics = run_training(
+                data_mode="seed_vig",
+                data_root=DATA_ROOT,
+                epochs=1,
+                sequence_length=4,
+                batch_size=2,
+                embedding_dim=16,
+                attention_heads=4,
+                max_batches=1,
+                eval_max_batches=1,
+                split="train",
+                eval_split="test",
+                fold=0,
+                loss_mode="classification",
+                run_dir=Path(temp_dir) / "seed_vig_cls",
+                seed=45,
+            )
+
+        self.assertIn("test_accuracy", metrics)
+        self.assertEqual(metrics["loss_mode"], "classification")
+        self.assertEqual(metrics["loss_weights"], "1.0,0.0,0.0")
+
+    def test_training_records_temporal_transformer_disabled_ablation(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            metrics = run_training(
+                data_mode="seed_vig",
+                data_root=DATA_ROOT,
+                epochs=1,
+                sequence_length=4,
+                batch_size=2,
+                embedding_dim=16,
+                attention_heads=4,
+                temporal_layers=0,
+                max_batches=1,
+                eval_max_batches=1,
+                split="train",
+                eval_split="test",
+                fold=0,
+                run_dir=Path(temp_dir) / "seed_vig_no_temporal",
+                seed=47,
+            )
+
+        self.assertIn("test_accuracy", metrics)
+        self.assertEqual(metrics["temporal_layers"], 0)
+        self.assertFalse(metrics["temporal_transformer_enabled"])
+
+    def test_training_records_channel_frequency_eeg_encoder_ablation(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            metrics = run_training(
+                data_mode="seed_vig",
+                data_root=DATA_ROOT,
+                epochs=1,
+                sequence_length=4,
+                batch_size=2,
+                embedding_dim=16,
+                attention_heads=4,
+                max_batches=1,
+                eval_max_batches=1,
+                split="train",
+                eval_split="test",
+                fold=0,
+                eeg_encoder="channel_frequency",
+                run_dir=Path(temp_dir) / "seed_vig_cf_encoder",
+                seed=55,
+            )
+
+        self.assertIn("test_accuracy", metrics)
+        self.assertEqual(metrics["eeg_encoder"], "channel_frequency")
+
     def test_seed_vig_training_runs_one_epoch_on_real_data_subset(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             metrics = run_training(
@@ -396,6 +661,8 @@ class PlaceholderTrainingScriptTests(unittest.TestCase):
                 "16",
                 "--attention-heads",
                 "4",
+                "--temporal-layers",
+                "0",
                 "--run-dir",
                 str(Path(tempfile.gettempdir()) / "hmstenet_test_synthetic"),
             ],
@@ -407,6 +674,8 @@ class PlaceholderTrainingScriptTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("loss:", result.stdout)
+        self.assertIn("temporal_layers: 0.000000", result.stdout)
+        self.assertIn("temporal_transformer_enabled: False", result.stdout)
 
     def test_seed_vig_training_script_runs_from_repository_root(self):
         repo_root = Path(__file__).resolve().parents[1]
@@ -429,6 +698,8 @@ class PlaceholderTrainingScriptTests(unittest.TestCase):
                 "16",
                 "--attention-heads",
                 "4",
+                "--temporal-layers",
+                "0",
                 "--max-batches",
                 "1",
                 "--run-dir",
@@ -445,6 +716,140 @@ class PlaceholderTrainingScriptTests(unittest.TestCase):
 
 
 class FoldSummaryScriptTests(unittest.TestCase):
+    def test_fold_summary_derives_kappa_and_per_class_metrics_from_confusion_matrix(self):
+        from experiments.summarize_folds import load_latest_metrics
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            run_dir = Path(temp_dir) / "seed_vig_baseline_best_f0"
+            run_dir.mkdir()
+            with (run_dir / "metrics.jsonl").open("w", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(
+                        {
+                            "test_accuracy": 0.0,
+                            "test_confusion_matrix": json.dumps(
+                                [[1, 1, 0], [0, 1, 1], [0, 0, 2]]
+                            ),
+                        }
+                    )
+                    + "\n"
+                )
+
+            metrics = load_latest_metrics(run_dir)
+
+        self.assertAlmostEqual(metrics["test_cohen_kappa"], 0.5)
+        self.assertAlmostEqual(metrics["test_class_0_recall"], 0.5)
+        self.assertAlmostEqual(metrics["test_class_2_precision"], 2 / 3)
+
+    def test_baseline_feature_flattening_concats_eeg_and_eog_sequences(self):
+        from experiments.train_baselines import flatten_baseline_batch
+
+        dataset = SyntheticSeedVIGSequenceDataset(
+            subjects=1,
+            windows_per_subject=6,
+            sequence_length=4,
+            seed=49,
+        )
+        batch = next(iter(DataLoader(dataset, batch_size=2)))
+
+        features, class_targets, perclos_targets = flatten_baseline_batch(
+            batch,
+            enabled_modalities=("eeg", "eog"),
+        )
+
+        expected_dim = 4 * 21 * 25 + 4 * 36
+        self.assertEqual(tuple(features.shape), (2, expected_dim))
+        self.assertEqual(tuple(class_targets.shape), (2,))
+        self.assertEqual(tuple(perclos_targets.shape), (2,))
+
+    def test_mlp_baseline_runs_one_epoch_on_synthetic_data(self):
+        from experiments.train_baselines import run_baseline
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            metrics = run_baseline(
+                model_name="mlp",
+                data_mode="synthetic",
+                epochs=1,
+                subjects=2,
+                windows_per_subject=7,
+                sequence_length=4,
+                batch_size=2,
+                embedding_dim=16,
+                max_batches=1,
+                eval_max_batches=1,
+                run_dir=Path(temp_dir) / "baseline_mlp",
+                seed=51,
+            )
+
+        self.assertEqual(metrics["baseline_model"], "mlp")
+        self.assertIn("test_accuracy", metrics)
+        self.assertIn("test_macro_f1", metrics)
+        self.assertIn("test_pearson", metrics)
+
+    def test_gru_baseline_runs_one_epoch_on_synthetic_data(self):
+        from experiments.train_baselines import run_baseline
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            metrics = run_baseline(
+                model_name="gru",
+                data_mode="synthetic",
+                epochs=1,
+                subjects=2,
+                windows_per_subject=7,
+                sequence_length=4,
+                batch_size=2,
+                embedding_dim=16,
+                max_batches=1,
+                eval_max_batches=1,
+                run_dir=Path(temp_dir) / "baseline_gru",
+                seed=53,
+            )
+
+        self.assertEqual(metrics["baseline_model"], "gru")
+        self.assertIn("test_accuracy", metrics)
+        self.assertIn("test_macro_f1", metrics)
+        self.assertIn("test_pearson", metrics)
+
+    def test_baseline_training_script_runs_from_repository_root(self):
+        repo_root = Path(__file__).resolve().parents[1]
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                "experiments/train_baselines.py",
+                "--model",
+                "mlp",
+                "--data-mode",
+                "synthetic",
+                "--epochs",
+                "1",
+                "--subjects",
+                "1",
+                "--windows-per-subject",
+                "6",
+                "--sequence-length",
+                "4",
+                "--batch-size",
+                "2",
+                "--embedding-dim",
+                "16",
+                "--max-batches",
+                "1",
+                "--eval-max-batches",
+                "1",
+                "--run-dir",
+                str(Path(tempfile.gettempdir()) / "hmstenet_test_baseline_mlp"),
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("baseline_model: mlp", result.stdout)
+        self.assertIn("test_accuracy:", result.stdout)
+
     def test_summarizes_fold_metrics_as_mean_and_std(self):
         from experiments.summarize_folds import summarize_fold_runs
 
