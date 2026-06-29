@@ -680,3 +680,70 @@ Paper-style 随机窗口划分确实会显著提高结果，但当前复现仍�
 严格 train/val/test fair eval 下，Ours 二分类达到 80.78%，明显优于 repaired HMS-TENet 的 76.69%；
 Ours 的主要优势体现在连续 PERCLOS 估计，而不是单纯追求最高分类准确率。
 ```
+
+## Paper-Style 对齐实验：5Bands 与阈值
+
+### 目的
+
+继续解释为什么当前 repaired HMS-TENet 复现结果低于原文 97.96%。原文方法描述中使用 alpha、beta、gamma 三个 EEG 频带，而上一轮 paper-style 复现使用的是 `EEG_Feature_2Hz` 中 25 个频率 bin 的近似重采样。因此本轮改为使用官方 `EEG_Feature_5Bands`，并只取：
+
+```text
+alpha: 8-14 Hz
+beta:  14-31 Hz
+gamma: 31-50 Hz
+```
+
+同时测试不同 PERCLOS 二分类阈值。
+
+### 设置
+
+- 代码分支：`HMS-TENet-repro-original/repro/paper-style-alignment`
+- 脚本：`experiments/train_paper_style_intra_subject.py`
+- 参数新增：
+
+```text
+--eeg-source 2hz|5bands
+--binary-threshold 0.30/0.35/0.40
+```
+
+- 协议：paper-style intra-experiment random window split
+- 单位：23 个实验文件
+- 划分：train 70%，val 10%，test 20%
+- 模型：repaired HMS-TENet，分类和回归分开训练
+
+### 汇总结果
+
+| EEG Source | Threshold | Accuracy (%) | Macro-F1 (%) | COR | RMSE |
+|---|---:|---:|---:|---:|---:|
+| 2Hz approximate | 0.35 | 88.64 +/- 6.63 | 77.72 +/- 14.14 | 0.8803 +/- 0.1675 | 0.0850 +/- 0.0480 |
+| 5Bands alpha/beta/gamma | 0.30 | **91.18 +/- 6.70** | 75.49 +/- 15.27 | 0.9044 +/- 0.0837 | 0.0801 +/- 0.0355 |
+| 5Bands alpha/beta/gamma | 0.35 | 89.87 +/- 7.03 | 80.48 +/- 13.16 | **0.9249 +/- 0.0554** | **0.0718 +/- 0.0210** |
+| 5Bands alpha/beta/gamma | 0.40 | 85.86 +/- 10.79 | **80.81 +/- 13.31** | 0.9153 +/- 0.0635 | 0.0776 +/- 0.0340 |
+
+### 结论
+
+使用官方 `EEG_Feature_5Bands` 后，结果相比 2Hz 近似有所提升，尤其是回归指标：
+
+```text
+COR:  0.8803 -> 0.9249
+RMSE: 0.0850 -> 0.0718
+```
+
+但仍未达到原文：
+
+```text
+Accuracy 97.96%
+COR      0.9883
+RMSE     0.0396
+```
+
+阈值实验显示，`0.30` 可以提高 Accuracy 到 91.18%，但 Macro-F1 下降，说明高准确率部分来自类别不均衡；`0.35` 的分类和回归更均衡；`0.40` 没有带来准确率提升。因此，当前差距不能仅靠 PERCLOS 阈值解释，更可能来自：
+
+```text
+1. 原文从 Raw_Data 重新提取 8 秒内时序 DE，而当前 5Bands 官方特征没有 16 个时间片；
+2. 当前 5Bands 适配只能把 alpha/beta/gamma 标量重复到 16 维，仍不是原文真正的 [3,17,16] 时序特征；
+3. 原文具体 intra-subject 划分细节仍不透明；
+4. 原文分类标签阈值仍未明确公开。
+```
+
+下一步若继续追原文 97%，最应该尝试的是从 `Raw_Data` 复现原仓库 `dataprocessing/bands.py` 的 8 秒内三频带 DE 提取，而不是继续调分类阈值。
