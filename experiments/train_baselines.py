@@ -17,8 +17,10 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from model.data_processing import (
     DEFAULT_SEED_VIG_ROOT,
+    LABEL_MODE_CHOICES,
     SeedVIGFeatureSequenceDataset,
     SyntheticSeedVIGSequenceDataset,
+    label_mode_num_classes,
 )
 from experiments.train_placeholder import (
     _classification_metrics,
@@ -67,7 +69,7 @@ def sequence_baseline_batch(batch, enabled_modalities=("eeg", "eog")):
 
 
 class MLPBaseline(nn.Module):
-    def __init__(self, input_dim, hidden_dim=128, dropout=0.1):
+    def __init__(self, input_dim, hidden_dim=128, dropout=0.1, num_classes=3):
         super().__init__()
         self.backbone = nn.Sequential(
             nn.LayerNorm(input_dim),
@@ -77,7 +79,7 @@ class MLPBaseline(nn.Module):
             nn.Linear(hidden_dim, hidden_dim),
             nn.GELU(),
         )
-        self.classifier = nn.Linear(hidden_dim, 3)
+        self.classifier = nn.Linear(hidden_dim, num_classes)
         self.regressor = nn.Sequential(nn.Linear(hidden_dim, 1), nn.Sigmoid())
 
     def forward(self, features):
@@ -89,12 +91,12 @@ class MLPBaseline(nn.Module):
 
 
 class GRUBaseline(nn.Module):
-    def __init__(self, input_dim, hidden_dim=128, dropout=0.1):
+    def __init__(self, input_dim, hidden_dim=128, dropout=0.1, num_classes=3):
         super().__init__()
         self.input_norm = nn.LayerNorm(input_dim)
         self.gru = nn.GRU(input_dim, hidden_dim, batch_first=True)
         self.dropout = nn.Dropout(dropout)
-        self.classifier = nn.Linear(hidden_dim, 3)
+        self.classifier = nn.Linear(hidden_dim, num_classes)
         self.regressor = nn.Sequential(nn.Linear(hidden_dim, 1), nn.Sigmoid())
 
     def forward(self, sequence):
@@ -116,7 +118,9 @@ def _make_dataset(
     split,
     split_strategy,
     fold,
+    validation_fold,
     seed,
+    label_mode,
 ):
     if data_mode == "synthetic":
         return SyntheticSeedVIGSequenceDataset(
@@ -124,6 +128,7 @@ def _make_dataset(
             windows_per_subject=windows_per_subject,
             sequence_length=sequence_length,
             seed=seed,
+            label_mode=label_mode,
         )
     if data_mode == "seed_vig":
         return SeedVIGFeatureSequenceDataset(
@@ -132,6 +137,8 @@ def _make_dataset(
             split=split,
             split_strategy=split_strategy,
             fold=fold,
+            validation_fold=validation_fold,
+            label_mode=label_mode,
         )
     raise ValueError("data_mode must be `synthetic` or `seed_vig`")
 
@@ -165,7 +172,15 @@ def _deep_loss(outputs, class_targets, perclos_targets):
     }
 
 
-def _evaluate_deep_model(model, loader, device, model_name, enabled_modalities, max_batches=None):
+def _evaluate_deep_model(
+    model,
+    loader,
+    device,
+    model_name,
+    enabled_modalities,
+    max_batches=None,
+    num_classes=3,
+):
     model.eval()
     totals = {"loss": 0.0, "classification": 0.0, "regression": 0.0}
     class_predictions = []
@@ -202,7 +217,11 @@ def _evaluate_deep_model(model, loader, device, model_name, enabled_modalities, 
     if steps == 0:
         raise RuntimeError("evaluation produced no batches")
 
-    classification = _classification_metrics(torch.cat(class_predictions), torch.cat(class_targets_list))
+    classification = _classification_metrics(
+        torch.cat(class_predictions),
+        torch.cat(class_targets_list),
+        num_classes=num_classes,
+    )
     regression = _regression_metrics(torch.cat(perclos_predictions), torch.cat(perclos_targets_list))
     return {
         "test_loss": totals["loss"] / steps,
@@ -212,15 +231,11 @@ def _evaluate_deep_model(model, loader, device, model_name, enabled_modalities, 
         "test_macro_f1": classification["macro_f1"],
         "test_balanced_accuracy": classification["balanced_accuracy"],
         "test_cohen_kappa": classification["cohen_kappa"],
-        "test_class_0_precision": classification["class_0_precision"],
-        "test_class_0_recall": classification["class_0_recall"],
-        "test_class_0_f1": classification["class_0_f1"],
-        "test_class_1_precision": classification["class_1_precision"],
-        "test_class_1_recall": classification["class_1_recall"],
-        "test_class_1_f1": classification["class_1_f1"],
-        "test_class_2_precision": classification["class_2_precision"],
-        "test_class_2_recall": classification["class_2_recall"],
-        "test_class_2_f1": classification["class_2_f1"],
+        **{
+            f"test_{name}": value
+            for name, value in classification.items()
+            if name.startswith("class_")
+        },
         "test_mae": regression["mae"],
         "test_rmse": regression["rmse"],
         "test_pearson": regression["pearson"],
@@ -250,13 +265,15 @@ def _run_deep_baseline(
     max_batches,
     eval_max_batches,
     run_dir,
+    label_mode,
+    num_classes,
 ):
     torch.manual_seed(seed)
     flat_dim, sequence_dim = _infer_feature_dims(train_dataset, enabled_modalities)
     if model_name == "mlp":
-        model = MLPBaseline(flat_dim, hidden_dim=embedding_dim).to(device)
+        model = MLPBaseline(flat_dim, hidden_dim=embedding_dim, num_classes=num_classes).to(device)
     elif model_name == "gru":
-        model = GRUBaseline(sequence_dim, hidden_dim=embedding_dim).to(device)
+        model = GRUBaseline(sequence_dim, hidden_dim=embedding_dim, num_classes=num_classes).to(device)
     else:
         raise ValueError(f"unsupported deep baseline: {model_name}")
 
@@ -309,6 +326,7 @@ def _run_deep_baseline(
         model_name=model_name,
         enabled_modalities=enabled_modalities,
         max_batches=eval_max_batches,
+        num_classes=num_classes,
     )
     metrics = {
         **last_train,
@@ -318,6 +336,8 @@ def _run_deep_baseline(
         "best_epoch": epochs,
         "baseline_model": model_name,
         "modalities": ",".join(enabled_modalities),
+        "label_mode": label_mode,
+        "num_classes": num_classes,
         "run_dir": str(run_dir),
     }
     _write_metrics(run_dir, metrics)
@@ -371,6 +391,8 @@ def _run_sklearn_baseline(
     run_dir,
     random_forest_estimators,
     svm_c,
+    label_mode,
+    num_classes,
 ):
     RandomForestClassifier, LinearSVC, StandardScaler, make_pipeline = _require_sklearn()
     train_x, train_y, _ = _collect_flat_dataset(
@@ -404,8 +426,8 @@ def _run_sklearn_baseline(
     model.fit(train_x, train_y)
     predictions = torch.as_tensor(model.predict(test_x), dtype=torch.long)
     targets = torch.as_tensor(test_y, dtype=torch.long)
-    classification = _classification_metrics(predictions, targets)
-    class_as_perclos = predictions.float() / 2.0
+    classification = _classification_metrics(predictions, targets, num_classes=num_classes)
+    class_as_perclos = predictions.float() / float(num_classes - 1)
     regression = _regression_metrics(class_as_perclos, test_perclos.float())
 
     metrics = {
@@ -413,15 +435,11 @@ def _run_sklearn_baseline(
         "test_macro_f1": classification["macro_f1"],
         "test_balanced_accuracy": classification["balanced_accuracy"],
         "test_cohen_kappa": classification["cohen_kappa"],
-        "test_class_0_precision": classification["class_0_precision"],
-        "test_class_0_recall": classification["class_0_recall"],
-        "test_class_0_f1": classification["class_0_f1"],
-        "test_class_1_precision": classification["class_1_precision"],
-        "test_class_1_recall": classification["class_1_recall"],
-        "test_class_1_f1": classification["class_1_f1"],
-        "test_class_2_precision": classification["class_2_precision"],
-        "test_class_2_recall": classification["class_2_recall"],
-        "test_class_2_f1": classification["class_2_f1"],
+        **{
+            f"test_{name}": value
+            for name, value in classification.items()
+            if name.startswith("class_")
+        },
         "test_mae": regression["mae"],
         "test_rmse": regression["rmse"],
         "test_pearson": regression["pearson"],
@@ -432,6 +450,8 @@ def _run_sklearn_baseline(
         "best_epoch": 1,
         "baseline_model": model_name,
         "modalities": ",".join(enabled_modalities),
+        "label_mode": label_mode,
+        "num_classes": num_classes,
         "run_dir": str(run_dir),
     }
     _write_metrics(run_dir, metrics)
@@ -457,15 +477,18 @@ def run_baseline(
     eval_split="test",
     split_strategy="within_experiment_5fold",
     fold=0,
+    validation_fold=None,
     enabled_modalities=("eeg", "eog"),
     run_dir=None,
     random_forest_estimators=200,
     svm_c=1.0,
+    label_mode="three_class",
 ):
     model_name = model_name.lower()
     if model_name not in SUPPORTED_BASELINES:
         raise ValueError(f"model_name must be one of: {SUPPORTED_BASELINES}")
     enabled_modalities = parse_modalities(enabled_modalities)
+    num_classes = label_mode_num_classes(label_mode)
     device = torch.device(device)
     run_dir = _make_run_dir(run_dir, data_mode, model_name)
 
@@ -478,7 +501,9 @@ def run_baseline(
         split,
         split_strategy,
         fold,
+        validation_fold,
         seed,
+        label_mode,
     )
     if data_mode == "synthetic":
         eval_dataset = train_dataset
@@ -492,7 +517,9 @@ def run_baseline(
             eval_split,
             split_strategy,
             fold,
+            validation_fold,
             seed,
+            label_mode,
         )
 
     if model_name in ("mlp", "gru"):
@@ -510,6 +537,8 @@ def run_baseline(
             max_batches=max_batches,
             eval_max_batches=eval_max_batches,
             run_dir=run_dir,
+            label_mode=label_mode,
+            num_classes=num_classes,
         )
     return _run_sklearn_baseline(
         model_name=model_name,
@@ -523,6 +552,8 @@ def run_baseline(
         run_dir=run_dir,
         random_forest_estimators=random_forest_estimators,
         svm_c=svm_c,
+        label_mode=label_mode,
+        num_classes=num_classes,
     )
 
 
@@ -542,15 +573,17 @@ def main():
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--max-batches", type=int, default=None)
     parser.add_argument("--eval-max-batches", type=int, default=None)
-    parser.add_argument("--split", choices=("all", "train", "test"), default="train")
-    parser.add_argument("--eval-split", choices=("all", "train", "test"), default="test")
+    parser.add_argument("--split", choices=("all", "train", "val", "test"), default="train")
+    parser.add_argument("--eval-split", choices=("all", "train", "val", "test"), default="test")
     parser.add_argument(
         "--split-strategy",
         choices=("within_experiment_5fold", "group_subject"),
         default="within_experiment_5fold",
     )
     parser.add_argument("--fold", type=int, default=0)
+    parser.add_argument("--validation-fold", type=int, default=None)
     parser.add_argument("--modalities", default="eeg,eog")
+    parser.add_argument("--label-mode", choices=LABEL_MODE_CHOICES, default="three_class")
     parser.add_argument("--run-dir", default=None)
     parser.add_argument("--random-forest-estimators", type=int, default=200)
     parser.add_argument("--svm-c", type=float, default=1.0)
@@ -575,10 +608,12 @@ def main():
         eval_split=args.eval_split,
         split_strategy=args.split_strategy,
         fold=args.fold,
+        validation_fold=args.validation_fold,
         enabled_modalities=parse_modalities(args.modalities),
         run_dir=args.run_dir,
         random_forest_estimators=args.random_forest_estimators,
         svm_c=args.svm_c,
+        label_mode=args.label_mode,
     )
     for name, value in metrics.items():
         if isinstance(value, bool):

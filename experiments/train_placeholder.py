@@ -15,8 +15,10 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from model.data_processing import (
     DEFAULT_SEED_VIG_ROOT,
+    LABEL_MODE_CHOICES,
     SeedVIGFeatureSequenceDataset,
     SyntheticSeedVIGSequenceDataset,
+    label_mode_num_classes,
 )
 from model.flexible_network import EEG_ENCODER_CHOICES, ExtensibleHMSTENet
 from model.training_utils import (
@@ -192,7 +194,16 @@ def _regression_metrics(predictions, targets):
     }
 
 
-def _evaluate(model, loader, device, enabled_modalities, loss_mode, max_batches=None):
+def _evaluate(
+    model,
+    loader,
+    device,
+    enabled_modalities,
+    loss_mode,
+    max_batches=None,
+    metric_prefix="test",
+    num_classes=None,
+):
     was_training = model.training
     model.eval()
 
@@ -208,6 +219,8 @@ def _evaluate(model, loader, device, enabled_modalities, loss_mode, max_batches=
             batch = _select_batch_modalities(batch, enabled_modalities)
             batch = _move_to_device(batch, device)
             outputs = model(batch["modalities"], modality_mask=batch["modality_mask"])
+            if num_classes is None:
+                num_classes = int(outputs["class_logits"].shape[-1])
             loss, components = multitask_loss(outputs, batch["targets"], loss_mode=loss_mode)
 
             totals["loss"] += float(loss.detach().cpu())
@@ -236,6 +249,7 @@ def _evaluate(model, loader, device, enabled_modalities, loss_mode, max_batches=
     classification = _classification_metrics(
         torch.cat(class_predictions),
         torch.cat(class_targets),
+        num_classes=num_classes,
     )
     regression = _regression_metrics(
         torch.cat(perclos_predictions),
@@ -243,34 +257,32 @@ def _evaluate(model, loader, device, enabled_modalities, loss_mode, max_batches=
     )
 
     return {
-        "test_loss": averaged["loss"],
-        "test_classification": averaged["classification"],
-        "test_ordinal": averaged["ordinal"],
-        "test_regression": averaged["regression"],
-        "test_accuracy": classification["accuracy"],
-        "test_macro_f1": classification["macro_f1"],
-        "test_balanced_accuracy": classification["balanced_accuracy"],
-        "test_cohen_kappa": classification["cohen_kappa"],
-        "test_class_0_precision": classification["class_0_precision"],
-        "test_class_0_recall": classification["class_0_recall"],
-        "test_class_0_f1": classification["class_0_f1"],
-        "test_class_1_precision": classification["class_1_precision"],
-        "test_class_1_recall": classification["class_1_recall"],
-        "test_class_1_f1": classification["class_1_f1"],
-        "test_class_2_precision": classification["class_2_precision"],
-        "test_class_2_recall": classification["class_2_recall"],
-        "test_class_2_f1": classification["class_2_f1"],
-        "test_mae": regression["mae"],
-        "test_rmse": regression["rmse"],
-        "test_pearson": regression["pearson"],
-        "test_confusion_matrix": json.dumps(classification["confusion_matrix"]),
-        "test_steps": steps,
+        f"{metric_prefix}_loss": averaged["loss"],
+        f"{metric_prefix}_classification": averaged["classification"],
+        f"{metric_prefix}_ordinal": averaged["ordinal"],
+        f"{metric_prefix}_regression": averaged["regression"],
+        f"{metric_prefix}_accuracy": classification["accuracy"],
+        f"{metric_prefix}_macro_f1": classification["macro_f1"],
+        f"{metric_prefix}_balanced_accuracy": classification["balanced_accuracy"],
+        f"{metric_prefix}_cohen_kappa": classification["cohen_kappa"],
+        **{
+            f"{metric_prefix}_{name}": value
+            for name, value in classification.items()
+            if name.startswith("class_")
+        },
+        f"{metric_prefix}_mae": regression["mae"],
+        f"{metric_prefix}_rmse": regression["rmse"],
+        f"{metric_prefix}_pearson": regression["pearson"],
+        f"{metric_prefix}_confusion_matrix": json.dumps(classification["confusion_matrix"]),
+        f"{metric_prefix}_steps": steps,
     }
 
 
 def _run_training_loop(
     dataset,
     eval_dataset=None,
+    validation_dataset=None,
+    test_dataset=None,
     data_mode="synthetic",
     epochs=1,
     sequence_length=8,
@@ -291,6 +303,8 @@ def _run_training_loop(
     enabled_modalities=("eeg", "eog"),
     loss_mode="full",
     eeg_encoder="mlp",
+    label_mode="three_class",
+    num_classes=3,
 ):
     torch.manual_seed(seed)
     enabled_modalities = parse_modalities(enabled_modalities)
@@ -302,9 +316,14 @@ def _run_training_loop(
     writer = _create_tensorboard_writer(run_dir, tensorboard)
 
     loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
-    eval_loader = None
-    if eval_dataset is not None:
-        eval_loader = DataLoader(eval_dataset, batch_size=batch_size, shuffle=False)
+    if validation_dataset is None and eval_dataset is not None:
+        validation_dataset = eval_dataset
+    validation_loader = None
+    if validation_dataset is not None:
+        validation_loader = DataLoader(validation_dataset, batch_size=batch_size, shuffle=False)
+    test_loader = None
+    if test_dataset is not None:
+        test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
     model = ExtensibleHMSTENet(
         eeg_channels=21,
         eeg_freq_bins=25,
@@ -314,6 +333,7 @@ def _run_training_loop(
         temporal_layers=temporal_layers,
         attention_heads=attention_heads,
         eeg_encoder=eeg_encoder,
+        num_classes=num_classes,
     ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
 
@@ -353,19 +373,21 @@ def _run_training_loop(
             raise RuntimeError("training produced no batches")
 
         epoch_metrics = {name: value / epoch_steps for name, value in totals.items()}
-        eval_metrics = {}
-        if eval_loader is not None:
-            eval_metrics = _evaluate(
+        validation_metrics = {}
+        if validation_loader is not None:
+            validation_metrics = _evaluate(
                 model,
-                eval_loader,
+                validation_loader,
                 device,
                 enabled_modalities=enabled_modalities,
                 loss_mode=loss_mode,
                 max_batches=eval_max_batches,
+                metric_prefix="val",
+                num_classes=num_classes,
             )
 
-        monitor_name = "test_loss" if eval_metrics else "loss"
-        monitor_loss = eval_metrics.get("test_loss", epoch_metrics["loss"])
+        monitor_name = "val_loss" if validation_metrics else "loss"
+        monitor_loss = validation_metrics.get("val_loss", epoch_metrics["loss"])
         if best_loss is None or monitor_loss < best_loss - early_stopping_min_delta:
             best_loss = monitor_loss
             best_epoch = epoch + 1
@@ -390,7 +412,7 @@ def _run_training_loop(
             "improved": improved,
             "stopped_early": stopped_early,
         }
-        row.update(eval_metrics)
+        row.update(validation_metrics)
         row["best_epoch"] = best_epoch
         row["selection_metric"] = monitor_name
         row["modalities"] = ",".join(enabled_modalities)
@@ -399,6 +421,8 @@ def _run_training_loop(
         row["temporal_layers"] = temporal_layers
         row["temporal_transformer_enabled"] = _temporal_transformer_enabled(temporal_layers)
         row["eeg_encoder"] = eeg_encoder
+        row["label_mode"] = label_mode
+        row["num_classes"] = num_classes
         if improved:
             torch.save(
                 {
@@ -420,14 +444,15 @@ def _run_training_loop(
             writer.add_scalar("LearningRate", optimizer.param_groups[0]["lr"], epoch + 1)
             writer.add_scalar("EarlyStopping/best_loss", best_loss, epoch + 1)
             writer.add_scalar("EarlyStopping/epochs_without_improvement", epochs_without_improvement, epoch + 1)
-            for metric_name, metric_value in eval_metrics.items():
+            for metric_name, metric_value in validation_metrics.items():
                 if isinstance(metric_value, (int, float)):
-                    tag_name = metric_name.replace("test_", "")
-                    writer.add_scalar(f"Test/{tag_name}", metric_value, epoch + 1)
+                    if metric_name.startswith("val_"):
+                        tag_name = metric_name.replace("val_", "")
+                        writer.add_scalar(f"Val/{tag_name}", metric_value, epoch + 1)
             writer.flush()
 
         last_metrics = dict(epoch_metrics)
-        last_metrics.update(eval_metrics)
+        last_metrics.update(validation_metrics)
         if stopped_early:
             break
 
@@ -441,15 +466,30 @@ def _run_training_loop(
         except TypeError:
             checkpoint = torch.load(best_model_path, map_location=device)
         model.load_state_dict(checkpoint["model_state_dict"])
-        if eval_loader is not None:
+        if validation_loader is not None:
             last_metrics.update(
                 _evaluate(
                     model,
-                    eval_loader,
+                    validation_loader,
                     device,
                     enabled_modalities=enabled_modalities,
                     loss_mode=loss_mode,
                     max_batches=eval_max_batches,
+                    metric_prefix="val",
+                    num_classes=num_classes,
+                )
+            )
+        if test_loader is not None:
+            last_metrics.update(
+                _evaluate(
+                    model,
+                    test_loader,
+                    device,
+                    enabled_modalities=enabled_modalities,
+                    loss_mode=loss_mode,
+                    max_batches=eval_max_batches,
+                    metric_prefix="test",
+                    num_classes=num_classes,
                 )
             )
         best_epoch = int(checkpoint["epoch"])
@@ -468,8 +508,13 @@ def _run_training_loop(
             "temporal_layers": temporal_layers,
             "temporal_transformer_enabled": _temporal_transformer_enabled(temporal_layers),
             "eeg_encoder": eeg_encoder,
+            "label_mode": label_mode,
+            "num_classes": num_classes,
+            "selection_metric": "val_loss" if validation_loader is not None else "loss",
         }
     )
+    final_metrics_path = run_dir / "final_metrics.json"
+    final_metrics_path.write_text(json.dumps(last_metrics, ensure_ascii=False, indent=2), encoding="utf-8")
     return last_metrics
 
 
@@ -494,12 +539,15 @@ def run_placeholder_training(
     enabled_modalities=("eeg", "eog"),
     loss_mode="full",
     eeg_encoder="mlp",
+    label_mode="three_class",
 ):
+    num_classes = label_mode_num_classes(label_mode)
     dataset = SyntheticSeedVIGSequenceDataset(
         subjects=subjects,
         windows_per_subject=windows_per_subject,
         sequence_length=sequence_length,
         seed=seed,
+        label_mode=label_mode,
     )
     return _run_training_loop(
         dataset,
@@ -523,6 +571,8 @@ def run_placeholder_training(
         enabled_modalities=enabled_modalities,
         loss_mode=loss_mode,
         eeg_encoder=eeg_encoder,
+        label_mode=label_mode,
+        num_classes=num_classes,
     )
 
 
@@ -544,9 +594,11 @@ def run_training(
     max_batches=None,
     eval_max_batches=None,
     split="train",
-    eval_split=None,
+    validation_split="val",
+    eval_split="test",
     split_strategy="within_experiment_5fold",
     fold=0,
+    validation_fold=None,
     eeg_feature="de_LDS",
     eog_method="features_table_ica",
     run_dir=None,
@@ -556,9 +608,11 @@ def run_training(
     enabled_modalities=("eeg", "eog"),
     loss_mode="full",
     eeg_encoder="mlp",
+    label_mode="three_class",
 ):
     enabled_modalities = parse_modalities(enabled_modalities)
     resolve_loss_weights(loss_mode)
+    num_classes = label_mode_num_classes(label_mode)
     if temporal_layers < 0:
         raise ValueError("temporal_layers must be greater than or equal to 0")
     if data_mode == "synthetic":
@@ -567,6 +621,7 @@ def run_training(
             windows_per_subject=windows_per_subject,
             sequence_length=sequence_length,
             seed=seed,
+            label_mode=label_mode,
         )
     elif data_mode == "seed_vig":
         dataset = SeedVIGFeatureSequenceDataset(
@@ -577,10 +632,25 @@ def run_training(
             split=split,
             split_strategy=split_strategy,
             fold=fold,
+            validation_fold=validation_fold,
+            label_mode=label_mode,
         )
-        eval_dataset = None
+        validation_dataset = None
+        if validation_split is not None:
+            validation_dataset = SeedVIGFeatureSequenceDataset(
+                root_path=data_root,
+                sequence_length=sequence_length,
+                eeg_feature=eeg_feature,
+                eog_method=eog_method,
+                split=validation_split,
+                split_strategy=split_strategy,
+                fold=fold,
+                validation_fold=validation_fold,
+                label_mode=label_mode,
+            )
+        test_dataset = None
         if eval_split is not None:
-            eval_dataset = SeedVIGFeatureSequenceDataset(
+            test_dataset = SeedVIGFeatureSequenceDataset(
                 root_path=data_root,
                 sequence_length=sequence_length,
                 eeg_feature=eeg_feature,
@@ -588,15 +658,19 @@ def run_training(
                 split=eval_split,
                 split_strategy=split_strategy,
                 fold=fold,
+                validation_fold=validation_fold,
+                label_mode=label_mode,
             )
     else:
         raise ValueError("data_mode must be `synthetic` or `seed_vig`")
     if data_mode == "synthetic":
-        eval_dataset = None
+        validation_dataset = None
+        test_dataset = None
 
     return _run_training_loop(
         dataset,
-        eval_dataset=eval_dataset,
+        validation_dataset=validation_dataset,
+        test_dataset=test_dataset,
         data_mode=data_mode,
         epochs=epochs,
         sequence_length=sequence_length,
@@ -617,6 +691,8 @@ def run_training(
         enabled_modalities=enabled_modalities,
         loss_mode=loss_mode,
         eeg_encoder=eeg_encoder,
+        label_mode=label_mode,
+        num_classes=num_classes,
     )
 
 
@@ -636,19 +712,22 @@ def main():
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--max-batches", type=int, default=None)
     parser.add_argument("--eval-max-batches", type=int, default=None)
-    parser.add_argument("--split", choices=("all", "train", "test"), default="train")
-    parser.add_argument("--eval-split", choices=("none", "all", "train", "test"), default="test")
+    parser.add_argument("--split", choices=("all", "train", "val", "test"), default="train")
+    parser.add_argument("--validation-split", choices=("none", "all", "train", "val", "test"), default="val")
+    parser.add_argument("--eval-split", choices=("none", "all", "train", "val", "test"), default="test")
     parser.add_argument(
         "--split-strategy",
         choices=("within_experiment_5fold", "group_subject"),
         default="within_experiment_5fold",
     )
     parser.add_argument("--fold", type=int, default=0)
+    parser.add_argument("--validation-fold", type=int, default=None)
     parser.add_argument("--eeg-feature", default="de_LDS")
     parser.add_argument("--eog-method", default="features_table_ica")
     parser.add_argument("--modalities", default="eeg,eog")
     parser.add_argument("--loss-mode", choices=tuple(LOSS_MODE_WEIGHTS.keys()), default="full")
     parser.add_argument("--eeg-encoder", choices=EEG_ENCODER_CHOICES, default="mlp")
+    parser.add_argument("--label-mode", choices=LABEL_MODE_CHOICES, default="three_class")
     parser.add_argument("--run-dir", default=None)
     parser.add_argument("--tensorboard", action="store_true")
     parser.add_argument("--early-stopping-patience", type=int, default=None)
@@ -672,14 +751,17 @@ def main():
         max_batches=args.max_batches,
         eval_max_batches=args.eval_max_batches,
         split=args.split,
+        validation_split=None if args.validation_split == "none" else args.validation_split,
         eval_split=None if args.eval_split == "none" else args.eval_split,
         split_strategy=args.split_strategy,
         fold=args.fold,
+        validation_fold=args.validation_fold,
         eeg_feature=args.eeg_feature,
         eog_method=args.eog_method,
         enabled_modalities=parse_modalities(args.modalities),
         loss_mode=args.loss_mode,
         eeg_encoder=args.eeg_encoder,
+        label_mode=args.label_mode,
         run_dir=args.run_dir,
         tensorboard=args.tensorboard,
         early_stopping_patience=args.early_stopping_patience,

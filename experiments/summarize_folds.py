@@ -124,8 +124,29 @@ def augment_classification_metrics(row):
 def load_latest_metrics(run_dir):
     run_dir = Path(run_dir)
     checkpoint_path = run_dir / "best_model.pt"
+    final_metrics_path = run_dir / "final_metrics.json"
     jsonl_path = run_dir / "metrics.jsonl"
     csv_path = run_dir / "metrics.csv"
+
+    if final_metrics_path.exists():
+        return augment_classification_metrics(json.loads(final_metrics_path.read_text(encoding="utf-8")))
+
+    if jsonl_path.exists():
+        lines = [line.strip() for line in jsonl_path.read_text(encoding="utf-8").splitlines()]
+        rows = [json.loads(line) for line in lines if line]
+        if not rows:
+            raise ValueError(f"empty metrics.jsonl: {jsonl_path}")
+        for row in reversed(rows):
+            if any(name.startswith("test_") for name in row):
+                return augment_classification_metrics(row)
+
+    if csv_path.exists():
+        with csv_path.open("r", newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle))
+        if rows:
+            for row in reversed(rows):
+                if any(name.startswith("test_") and row.get(name) not in (None, "") for name in row):
+                    return augment_classification_metrics(row)
 
     if checkpoint_path.exists():
         try:
@@ -145,15 +166,10 @@ def load_latest_metrics(run_dir):
             pass
 
     if jsonl_path.exists():
-        lines = [line.strip() for line in jsonl_path.read_text(encoding="utf-8").splitlines()]
-        lines = [line for line in lines if line]
-        if not lines:
-            raise ValueError(f"empty metrics.jsonl: {jsonl_path}")
-        return augment_classification_metrics(json.loads(lines[-1]))
+        if rows:
+            return augment_classification_metrics(rows[-1])
 
     if csv_path.exists():
-        with csv_path.open("r", newline="", encoding="utf-8") as handle:
-            rows = list(csv.DictReader(handle))
         if not rows:
             raise ValueError(f"empty metrics.csv: {csv_path}")
         return augment_classification_metrics(rows[-1])

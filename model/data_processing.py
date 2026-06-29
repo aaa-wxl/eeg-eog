@@ -9,6 +9,7 @@ from collections import Counter
 DEFAULT_SEED_VIG_ROOT = Path(__file__).resolve().parents[2] / "data" / "SEED-VIG"
 SEED_VIG_WINDOWS_PER_EXPERIMENT = 885
 SEED_VIG_SESSION_LENGTH = 177
+LABEL_MODE_CHOICES = ("three_class", "binary")
 
 
 def perclos_to_vigilance_class(perclos):
@@ -20,13 +21,34 @@ def perclos_to_vigilance_class(perclos):
     return labels
 
 
-def perclos_to_ordinal_targets(class_labels):
+def perclos_to_binary_vigilance_class(perclos):
+    """Map continuous PERCLOS to Awake/Fatigue labels for HMS-TENet-style binary comparison."""
+    values = torch.as_tensor(perclos, dtype=torch.float32)
+    return (values > 0.35).long()
+
+
+def label_mode_num_classes(label_mode):
+    if label_mode == "three_class":
+        return 3
+    if label_mode == "binary":
+        return 2
+    raise ValueError(f"label_mode must be one of: {LABEL_MODE_CHOICES}")
+
+
+def perclos_to_class(perclos, label_mode="three_class"):
+    if label_mode == "three_class":
+        return perclos_to_vigilance_class(perclos)
+    if label_mode == "binary":
+        return perclos_to_binary_vigilance_class(perclos)
+    raise ValueError(f"label_mode must be one of: {LABEL_MODE_CHOICES}")
+
+
+def perclos_to_ordinal_targets(class_labels, num_classes=3):
     """Encode class labels as cumulative ordinal targets."""
     labels = torch.as_tensor(class_labels, dtype=torch.long)
-    return torch.stack(
-        ((labels > 0).float(), (labels > 1).float()),
-        dim=-1,
-    )
+    if num_classes < 2:
+        raise ValueError("num_classes must be at least 2")
+    return torch.stack([(labels > threshold).float() for threshold in range(num_classes - 1)], dim=-1)
 
 
 @dataclass(frozen=True)
@@ -133,23 +155,48 @@ def load_seed_vig_experiment(pair, eeg_feature="de_LDS", eog_method="features_ta
     }
 
 
-def _sequence_allowed_by_split(subject_id, session_fold, split, split_strategy, fold, all_subjects):
+def _resolve_validation_fold(fold, validation_fold):
+    if validation_fold is None:
+        validation_fold = (fold + 1) % 5
+    validation_fold = int(validation_fold)
+    if validation_fold < 0 or validation_fold > 4:
+        raise ValueError("validation_fold must be in [0, 4]")
+    if validation_fold == fold:
+        raise ValueError("validation_fold must be different from test fold")
+    return validation_fold
+
+
+def _sequence_allowed_by_split(
+    subject_id,
+    session_fold,
+    split,
+    split_strategy,
+    fold,
+    all_subjects,
+    validation_fold=None,
+):
     if split == "all":
         return True
 
+    validation_fold = _resolve_validation_fold(fold, validation_fold)
     if split_strategy == "within_experiment_5fold":
         is_test = session_fold == fold
+        is_val = session_fold == validation_fold
     elif split_strategy == "group_subject":
-        fold_subjects = set(all_subjects[fold::5])
-        is_test = subject_id in fold_subjects
+        test_subjects = set(all_subjects[fold::5])
+        val_subjects = set(all_subjects[validation_fold::5])
+        is_test = subject_id in test_subjects
+        is_val = subject_id in val_subjects
     else:
         raise ValueError(f"Unsupported split_strategy: {split_strategy}")
 
     if split == "test":
         return is_test
+    if split == "val":
+        return is_val
     if split == "train":
-        return not is_test
-    raise ValueError("split must be one of: all, train, test")
+        return not is_test and not is_val
+    raise ValueError("split must be one of: all, train, val, test")
 
 
 class SeedVIGFeatureSequenceDataset(Dataset):
@@ -164,6 +211,8 @@ class SeedVIGFeatureSequenceDataset(Dataset):
         split="all",
         split_strategy="within_experiment_5fold",
         fold=0,
+        validation_fold=None,
+        label_mode="three_class",
     ):
         if sequence_length < 1:
             raise ValueError("sequence_length must be positive")
@@ -177,6 +226,9 @@ class SeedVIGFeatureSequenceDataset(Dataset):
         self.split = split
         self.split_strategy = split_strategy
         self.fold = int(fold)
+        self.validation_fold = _resolve_validation_fold(self.fold, validation_fold)
+        self.label_mode = label_mode
+        self.num_classes = label_mode_num_classes(label_mode)
         self.file_pairs = discover_seed_vig_files(self.root_path)
         self.all_subjects = sorted({pair.subject_id for pair in self.file_pairs})
         self.experiments = [
@@ -201,6 +253,7 @@ class SeedVIGFeatureSequenceDataset(Dataset):
                     self.split_strategy,
                     self.fold,
                     self.all_subjects,
+                    validation_fold=self.validation_fold,
                 ):
                     continue
                 for start in range(session_start, last_start + 1):
@@ -223,7 +276,7 @@ class SeedVIGFeatureSequenceDataset(Dataset):
         start = item.start
         stop = start + self.sequence_length
         perclos_seq = experiment["perclos"][start:stop].float()
-        class_label = perclos_to_vigilance_class(perclos_seq[-1])
+        class_label = perclos_to_class(perclos_seq[-1], label_mode=self.label_mode)
 
         return {
             "subject_id": torch.tensor(pair.subject_id, dtype=torch.long),
@@ -246,7 +299,7 @@ class SeedVIGFeatureSequenceDataset(Dataset):
             "targets": {
                 "perclos": perclos_seq,
                 "class": class_label,
-                "ordinal": perclos_to_ordinal_targets(class_label).float(),
+                "ordinal": perclos_to_ordinal_targets(class_label, num_classes=self.num_classes).float(),
             },
         }
 
@@ -281,6 +334,7 @@ class SyntheticSeedVIGSequenceDataset(Dataset):
         eeg_freq_bins=25,
         eog_features=36,
         seed=0,
+        label_mode="three_class",
     ):
         if sequence_length < 1:
             raise ValueError("sequence_length must be positive")
@@ -293,6 +347,8 @@ class SyntheticSeedVIGSequenceDataset(Dataset):
         self.eeg_channels = int(eeg_channels)
         self.eeg_freq_bins = int(eeg_freq_bins)
         self.eog_features = int(eog_features)
+        self.label_mode = label_mode
+        self.num_classes = label_mode_num_classes(label_mode)
 
         generator = torch.Generator().manual_seed(seed)
         self.eeg = torch.randn(
@@ -326,8 +382,8 @@ class SyntheticSeedVIGSequenceDataset(Dataset):
         subject_id, start = self.index[index]
         stop = start + self.sequence_length
         perclos_seq = self.perclos[subject_id, start:stop].float()
-        class_label = perclos_to_vigilance_class(perclos_seq[-1])
-        ordinal_label = perclos_to_ordinal_targets(class_label)
+        class_label = perclos_to_class(perclos_seq[-1], label_mode=self.label_mode)
+        ordinal_label = perclos_to_ordinal_targets(class_label, num_classes=self.num_classes)
 
         return {
             "subject_id": torch.tensor(subject_id, dtype=torch.long),

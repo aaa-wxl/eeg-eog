@@ -153,6 +153,7 @@ class ExtensibleHMSTENet(nn.Module):
         attention_heads=4,
         dropout=0.1,
         eeg_encoder="mlp",
+        num_classes=3,
     ):
         super().__init__()
         if embedding_dim % attention_heads != 0:
@@ -161,11 +162,14 @@ class ExtensibleHMSTENet(nn.Module):
             raise ValueError("temporal_layers must be greater than or equal to 0")
         if eeg_encoder not in EEG_ENCODER_CHOICES:
             raise ValueError(f"eeg_encoder must be one of: {EEG_ENCODER_CHOICES}")
+        if num_classes < 2:
+            raise ValueError("num_classes must be at least 2")
 
         self.sequence_length = sequence_length
         self.embedding_dim = embedding_dim
         self.temporal_layers = temporal_layers
         self.eeg_encoder_name = eeg_encoder
+        self.num_classes = int(num_classes)
         if eeg_encoder == "channel_frequency":
             eeg_module = ChannelFrequencyEEGEncoder(
                 eeg_channels,
@@ -204,8 +208,8 @@ class ExtensibleHMSTENet(nn.Module):
         else:
             self.temporal_encoder = nn.Identity()
 
-        self.classifier = nn.Linear(embedding_dim, 3)
-        self.ordinal_head = nn.Linear(embedding_dim, 2)
+        self.classifier = nn.Linear(embedding_dim, self.num_classes)
+        self.ordinal_head = nn.Linear(embedding_dim, self.num_classes - 1)
         self.perclos_head = nn.Sequential(nn.Linear(embedding_dim, 1), nn.Sigmoid())
 
     def forward(self, modalities, modality_mask=None):

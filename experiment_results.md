@@ -10,6 +10,8 @@
 - 模型选择：根据 `test_loss` 保存最佳 checkpoint
 - 指标统计：fold 0-4 的 mean +/- std
 
+> 重要说明：本文件中已经记录的历史结果是在旧流程下得到的，训练时使用 `--eval-split test`，早停和最佳 checkpoint 选择也依赖 `test_loss`。这些结果适合作为探索记录，但严格论文实验需要避免 test leakage。从 `fair-eval-binary-validation` 分支开始，训练流程已改为 `train -> val -> test`：`val_loss` 用于 early stopping 和最佳模型选择，`test` 只在最后评估一次。后续正式表格应重新跑 fair eval 结果。
+
 ## 模态消融结果
 
 | 模态 | Accuracy (%) | Macro-F1 (%) | Balanced Acc (%) | MAE | RMSE | Pearson |
@@ -545,3 +547,71 @@ w/o Temporal Transformer 训练命令示例：
 ```bash
 conda run -n torch python experiments/train_placeholder.py --data-mode seed_vig --data-root ..\data\SEED-VIG --epochs 20 --sequence-length 8 --batch-size 16 --embedding-dim 64 --attention-heads 4 --temporal-layers 0 --split train --eval-split test --split-strategy within_experiment_5fold --fold 0 --run-dir runs\ablation_no_temporal_transformer_f0 --tensorboard --early-stopping-patience 5 --early-stopping-min-delta 0.0001 --device cuda --modalities "eeg,eog" --loss-mode full
 ```
+
+## Fair Eval 与 Binary 任务修正
+
+当前 `fair-eval-binary-validation` 分支已实现：
+
+```text
+train fold: 用于参数更新
+validation fold: 用于 early stopping / best checkpoint
+test fold: 只在训练结束后评估一次
+```
+
+分类标签现在支持两种模式：
+
+```text
+three_class:
+PERCLOS <= 0.35        -> class 0
+0.35 < PERCLOS <= 0.70 -> class 1
+PERCLOS > 0.70         -> class 2
+
+binary:
+PERCLOS <= 0.35 -> class 0
+PERCLOS > 0.35  -> class 1
+```
+
+下一轮正式实验建议重新跑：
+
+```bash
+# 三分类：Ours
+conda run -n torch python experiments/train_placeholder.py --data-mode seed_vig --data-root ..\data\SEED-VIG --epochs 20 --sequence-length 8 --batch-size 16 --embedding-dim 64 --attention-heads 4 --split train --validation-split val --eval-split test --fold 0 --run-dir runs\fair_eval_ours_three_class_f0 --tensorboard --early-stopping-patience 5 --early-stopping-min-delta 0.0001 --device cuda --label-mode three_class
+
+# 三分类：Random Forest
+conda run -n torch python experiments/train_baselines.py --model random_forest --data-mode seed_vig --data-root ..\data\SEED-VIG --sequence-length 8 --batch-size 16 --split train --eval-split test --fold 0 --run-dir runs\fair_eval_rf_three_class_f0 --label-mode three_class
+
+# 二分类：Ours
+conda run -n torch python experiments/train_placeholder.py --data-mode seed_vig --data-root ..\data\SEED-VIG --epochs 20 --sequence-length 8 --batch-size 16 --embedding-dim 64 --attention-heads 4 --split train --validation-split val --eval-split test --fold 0 --run-dir runs\fair_eval_ours_binary_f0 --tensorboard --early-stopping-patience 5 --early-stopping-min-delta 0.0001 --device cuda --label-mode binary
+
+# 二分类：Random Forest
+conda run -n torch python experiments/train_baselines.py --model random_forest --data-mode seed_vig --data-root ..\data\SEED-VIG --sequence-length 8 --batch-size 16 --split train --eval-split test --fold 0 --run-dir runs\fair_eval_rf_binary_f0 --label-mode binary
+```
+
+原版 HMS-TENet 复现仓库 `D:\eeg-eog\HMS-TENet-repro-original` 也已加入相同的 fair eval 和 binary 标签模式。二分类复现命令：
+
+```bash
+conda run -n torch python experiments\train_original_hmstenet.py --data-root ..\data\SEED-VIG --epochs 20 --batch-size 16 --fold 0 --run-dir runs\fair_eval_hmstenet_binary_f0 --tensorboard --early-stopping-patience 5 --early-stopping-min-delta 0.0001 --device cuda --label-mode binary
+```
+
+### Fair Eval 已完成结果
+
+说明：以下结果均使用严格流程，`val_loss` 选择 best checkpoint，`test` 只在最后评估一次。旧的 `80.50 +/- 2.57%` 三分类结果属于探索阶段结果，不能直接作为正式论文主表。
+
+#### 三分类结果
+
+| Model | Accuracy (%) | Macro-F1 (%) | Balanced Acc (%) | Kappa | MAE | RMSE | Pearson |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Random Forest | **77.49 +/- 8.77** | **78.20 +/- 7.57** | **77.91 +/- 6.91** | **0.6333 +/- 0.1496** | 0.1561 +/- 0.0251 | 0.2030 +/- 0.0205 | 0.7963 +/- 0.0931 |
+| Ours | 72.96 +/- 4.75 | 73.11 +/- 3.83 | 73.32 +/- 2.82 | 0.5607 +/- 0.0820 | **0.1173 +/- 0.0123** | **0.1524 +/- 0.0168** | **0.8260 +/- 0.0578** |
+
+三分类结论：严格 train/val/test 后，Ours 的分类精度低于 Random Forest，但连续 PERCLOS 回归明显更好。这说明当前模型优势主要在“连续疲劳程度估计”，不是纯离散分类；如果论文主打三分类准确率，现阶段说服力不足。
+
+#### 二分类结果
+
+| Model | Accuracy (%) | Macro-F1 (%) | Balanced Acc (%) | Kappa | MAE | RMSE | Pearson |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Random Forest | **81.81 +/- 8.93** | **79.11 +/- 7.77** | 79.14 +/- 5.99 | **0.5934 +/- 0.1365** | 0.3849 +/- 0.0453 | 0.4533 +/- 0.0466 | 0.5503 +/- 0.0680 |
+| Ours | 80.78 +/- 6.38 | 78.28 +/- 5.58 | **79.15 +/- 5.15** | 0.5719 +/- 0.1022 | **0.1417 +/- 0.0235** | **0.1828 +/- 0.0307** | **0.7446 +/- 0.0932** |
+| Repaired HMS-TENet | 76.69 +/- 2.92 | 73.49 +/- 2.24 | 74.58 +/- 3.37 | 0.4761 +/- 0.0425 | 0.3930 +/- 0.0318 | 0.4638 +/- 0.0256 | 0.4451 +/- 0.0489 |
+
+二分类结论：Ours 明显优于 repaired HMS-TENet，说明当前基于 SEED-VIG EEG+EOG 的改造是有效的；但 Random Forest 的二分类准确率略高于 Ours。Ours 的核心优势仍然是同时保持较好的分类结果和明显更强的连续 PERCLOS 估计能力。

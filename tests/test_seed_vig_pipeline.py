@@ -12,6 +12,7 @@ from model.data_processing import (
     SeedVIGFeatureSequenceDataset,
     SyntheticSeedVIGSequenceDataset,
     discover_seed_vig_files,
+    perclos_to_binary_vigilance_class,
     perclos_to_ordinal_targets,
     perclos_to_vigilance_class,
     summarize_seed_vig_dataset,
@@ -33,12 +34,27 @@ class SeedVIGLabelTests(unittest.TestCase):
 
         self.assertTrue(torch.equal(labels, torch.tensor([0, 0, 1, 1, 2, 2])))
 
+    def test_binary_perclos_threshold_matches_hmstenet_two_class_setting(self):
+        values = torch.tensor([0.0, 0.35, 0.3501, 1.0])
+
+        labels = perclos_to_binary_vigilance_class(values)
+
+        self.assertTrue(torch.equal(labels, torch.tensor([0, 0, 1, 1])))
+
     def test_ordinal_targets_encode_ordered_vigilance_thresholds(self):
         class_labels = torch.tensor([0, 1, 2])
 
         ordinal = perclos_to_ordinal_targets(class_labels)
 
         expected = torch.tensor([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]])
+        self.assertTrue(torch.equal(ordinal, expected))
+
+    def test_binary_ordinal_targets_have_one_threshold(self):
+        class_labels = torch.tensor([0, 1])
+
+        ordinal = perclos_to_ordinal_targets(class_labels, num_classes=2)
+
+        expected = torch.tensor([[0.0], [1.0]])
         self.assertTrue(torch.equal(ordinal, expected))
 
 
@@ -147,6 +163,42 @@ class SeedVIGRealDatasetTests(unittest.TestCase):
         self.assertEqual(test_folds, {0})
         self.assertNotIn(0, train_folds)
 
+    def test_within_experiment_train_val_and_test_splits_are_disjoint(self):
+        train_dataset = SeedVIGFeatureSequenceDataset(
+            root_path=DATA_ROOT,
+            sequence_length=8,
+            split="train",
+            split_strategy="within_experiment_5fold",
+            fold=0,
+            validation_fold=1,
+        )
+        val_dataset = SeedVIGFeatureSequenceDataset(
+            root_path=DATA_ROOT,
+            sequence_length=8,
+            split="val",
+            split_strategy="within_experiment_5fold",
+            fold=0,
+            validation_fold=1,
+        )
+        test_dataset = SeedVIGFeatureSequenceDataset(
+            root_path=DATA_ROOT,
+            sequence_length=8,
+            split="test",
+            split_strategy="within_experiment_5fold",
+            fold=0,
+            validation_fold=1,
+        )
+
+        train_folds = {item.session_fold for item in train_dataset.sequence_index}
+        val_folds = {item.session_fold for item in val_dataset.sequence_index}
+        test_folds = {item.session_fold for item in test_dataset.sequence_index}
+
+        self.assertEqual(test_folds, {0})
+        self.assertEqual(val_folds, {1})
+        self.assertFalse(train_folds & val_folds)
+        self.assertFalse(train_folds & test_folds)
+        self.assertFalse(val_folds & test_folds)
+
     def test_group_subject_train_and_test_splits_do_not_share_subjects(self):
         train_dataset = SeedVIGFeatureSequenceDataset(
             root_path=DATA_ROOT,
@@ -175,6 +227,52 @@ class SeedVIGRealDatasetTests(unittest.TestCase):
         self.assertTrue(test_subjects)
         self.assertTrue(train_subjects)
         self.assertFalse(train_subjects & test_subjects)
+
+    def test_group_subject_train_val_and_test_splits_are_disjoint(self):
+        train_dataset = SeedVIGFeatureSequenceDataset(
+            root_path=DATA_ROOT,
+            sequence_length=8,
+            split="train",
+            split_strategy="group_subject",
+            fold=0,
+            validation_fold=1,
+        )
+        val_dataset = SeedVIGFeatureSequenceDataset(
+            root_path=DATA_ROOT,
+            sequence_length=8,
+            split="val",
+            split_strategy="group_subject",
+            fold=0,
+            validation_fold=1,
+        )
+        test_dataset = SeedVIGFeatureSequenceDataset(
+            root_path=DATA_ROOT,
+            sequence_length=8,
+            split="test",
+            split_strategy="group_subject",
+            fold=0,
+            validation_fold=1,
+        )
+
+        train_subjects = {
+            train_dataset.file_pairs[item.experiment_index].subject_id
+            for item in train_dataset.sequence_index
+        }
+        val_subjects = {
+            val_dataset.file_pairs[item.experiment_index].subject_id
+            for item in val_dataset.sequence_index
+        }
+        test_subjects = {
+            test_dataset.file_pairs[item.experiment_index].subject_id
+            for item in test_dataset.sequence_index
+        }
+
+        self.assertTrue(train_subjects)
+        self.assertTrue(val_subjects)
+        self.assertTrue(test_subjects)
+        self.assertFalse(train_subjects & val_subjects)
+        self.assertFalse(train_subjects & test_subjects)
+        self.assertFalse(val_subjects & test_subjects)
 
     def test_seed_vig_inspection_script_reports_dataset_summary(self):
         repo_root = Path(__file__).resolve().parents[1]
@@ -495,10 +593,12 @@ class PlaceholderTrainingScriptTests(unittest.TestCase):
             )
 
             self.assertIn("test_loss", metrics)
+            self.assertIn("val_loss", metrics)
             self.assertIn("test_accuracy", metrics)
             self.assertIn("test_macro_f1", metrics)
             self.assertIn("test_balanced_accuracy", metrics)
             self.assertIn("test_rmse", metrics)
+            self.assertEqual(metrics["selection_metric"], "val_loss")
             self.assertTrue((run_dir / "metrics.csv").read_text(encoding="utf-8").startswith("epoch,"))
 
     def test_training_saves_best_checkpoint_and_reports_its_test_metrics(self):
@@ -526,7 +626,36 @@ class PlaceholderTrainingScriptTests(unittest.TestCase):
             self.assertTrue(best_model_path.exists())
             self.assertEqual(metrics["best_model_path"], str(best_model_path))
             self.assertIn("best_epoch", metrics)
-            self.assertAlmostEqual(metrics["test_loss"], metrics["best_loss"], places=6)
+            self.assertEqual(metrics["selection_metric"], "val_loss")
+            self.assertIn("test_loss", metrics)
+            self.assertIn("val_loss", metrics)
+
+    def test_binary_label_mode_runs_with_two_class_outputs(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            metrics = run_training(
+                data_mode="seed_vig",
+                data_root=DATA_ROOT,
+                epochs=1,
+                sequence_length=4,
+                batch_size=2,
+                embedding_dim=16,
+                attention_heads=4,
+                max_batches=1,
+                eval_max_batches=1,
+                split="train",
+                eval_split="test",
+                validation_split="val",
+                fold=0,
+                label_mode="binary",
+                run_dir=Path(temp_dir) / "seed_vig_binary",
+                seed=42,
+            )
+
+        confusion = json.loads(metrics["test_confusion_matrix"])
+        self.assertEqual(metrics["label_mode"], "binary")
+        self.assertEqual(metrics["num_classes"], 2)
+        self.assertEqual(len(confusion), 2)
+        self.assertEqual(len(confusion[0]), 2)
 
     def test_training_runs_eog_only_ablation_on_real_data_subset(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -850,6 +979,31 @@ class FoldSummaryScriptTests(unittest.TestCase):
         self.assertIn("baseline_model: mlp", result.stdout)
         self.assertIn("test_accuracy:", result.stdout)
 
+    def test_binary_mlp_baseline_runs_one_epoch_on_synthetic_data(self):
+        from experiments.train_baselines import run_baseline
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            metrics = run_baseline(
+                model_name="mlp",
+                data_mode="synthetic",
+                epochs=1,
+                subjects=2,
+                windows_per_subject=7,
+                sequence_length=4,
+                batch_size=2,
+                embedding_dim=16,
+                max_batches=1,
+                eval_max_batches=1,
+                label_mode="binary",
+                run_dir=Path(temp_dir) / "baseline_mlp_binary",
+                seed=54,
+            )
+
+        confusion = json.loads(metrics["test_confusion_matrix"])
+        self.assertEqual(metrics["label_mode"], "binary")
+        self.assertEqual(metrics["num_classes"], 2)
+        self.assertEqual(len(confusion), 2)
+
     def test_summarizes_fold_metrics_as_mean_and_std(self):
         from experiments.summarize_folds import summarize_fold_runs
 
@@ -910,20 +1064,22 @@ class FoldSummaryScriptTests(unittest.TestCase):
         self.assertIn("Missing runs:", result.stdout)
         self.assertIn("test_accuracy", result.stdout)
 
-    def test_fold_summary_prefers_best_checkpoint_metrics_over_last_log_row(self):
+    def test_fold_summary_prefers_final_metrics_over_best_checkpoint(self):
         from experiments.summarize_folds import load_latest_metrics
 
         with tempfile.TemporaryDirectory() as temp_dir:
             run_dir = Path(temp_dir) / "seed_vig_baseline_best_f0"
             run_dir.mkdir()
             with (run_dir / "metrics.jsonl").open("w", encoding="utf-8") as handle:
-                handle.write(json.dumps({"test_accuracy": 0.10, "test_loss": 2.0}) + "\n")
+                handle.write(json.dumps({"val_accuracy": 0.10, "val_loss": 2.0}) + "\n")
+            with (run_dir / "final_metrics.json").open("w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"test_accuracy": 0.80, "test_loss": 0.6, "best_epoch": 4}))
             torch.save(
                 {
                     "epoch": 3,
                     "metrics": {
-                        "test_accuracy": 0.90,
-                        "test_loss": 0.5,
+                        "val_accuracy": 0.90,
+                        "val_loss": 0.5,
                         "best_epoch": 3,
                     },
                 },
@@ -932,8 +1088,34 @@ class FoldSummaryScriptTests(unittest.TestCase):
 
             metrics = load_latest_metrics(run_dir)
 
-        self.assertAlmostEqual(metrics["test_accuracy"], 0.90)
-        self.assertAlmostEqual(metrics["test_loss"], 0.5)
+        self.assertAlmostEqual(metrics["test_accuracy"], 0.80)
+        self.assertAlmostEqual(metrics["test_loss"], 0.6)
+        self.assertEqual(metrics["best_epoch"], 4)
+
+    def test_fold_summary_falls_back_to_best_checkpoint_metrics(self):
+        from experiments.summarize_folds import load_latest_metrics
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            run_dir = Path(temp_dir) / "seed_vig_baseline_best_f0"
+            run_dir.mkdir()
+            with (run_dir / "metrics.jsonl").open("w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"val_accuracy": 0.10, "val_loss": 2.0}) + "\n")
+            torch.save(
+                {
+                    "epoch": 3,
+                    "metrics": {
+                        "val_accuracy": 0.90,
+                        "val_loss": 0.5,
+                        "best_epoch": 3,
+                    },
+                },
+                run_dir / "best_model.pt",
+            )
+
+            metrics = load_latest_metrics(run_dir)
+
+        self.assertAlmostEqual(metrics["val_accuracy"], 0.90)
+        self.assertAlmostEqual(metrics["val_loss"], 0.5)
         self.assertEqual(metrics["best_epoch"], 3)
 
 
