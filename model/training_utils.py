@@ -6,6 +6,7 @@ LOSS_MODE_WEIGHTS = {
     "classification": (1.0, 0.0, 0.0),
     "classification_ordinal": (1.0, 0.5, 0.0),
     "classification_regression": (1.0, 0.0, 0.5),
+    "ordinal_regression": (0.0, 0.5, 0.5),
     "full": (1.0, 0.5, 0.5),
 }
 
@@ -49,15 +50,31 @@ def apply_auxiliary_modality_dropout(batch, drop_probability=0.2, modalities=("e
     return output
 
 
+def pearson_correlation_loss(predictions, targets, eps=1e-8):
+    predictions = predictions.float().reshape(-1)
+    targets = targets.float().reshape(-1)
+    centered_predictions = predictions - predictions.mean()
+    centered_targets = targets - targets.mean()
+    numerator = torch.sum(centered_predictions * centered_targets)
+    denominator = (
+        torch.linalg.vector_norm(centered_predictions)
+        * torch.linalg.vector_norm(centered_targets)
+    ).clamp_min(eps)
+    return 1.0 - numerator / denominator
+
+
 def multitask_loss(
     outputs,
     targets,
     classification_weight=None,
     ordinal_weight=None,
     regression_weight=None,
+    pearson_weight=0.0,
     loss_mode="full",
 ):
     """Combine three-class, ordinal, and PERCLOS regression objectives."""
+    if pearson_weight < 0.0:
+        raise ValueError("pearson_weight must be non-negative")
     default_classification, default_ordinal, default_regression = resolve_loss_weights(loss_mode)
     if classification_weight is None:
         classification_weight = default_classification
@@ -74,16 +91,20 @@ def multitask_loss(
 
     classification = F.cross_entropy(outputs["class_logits"], class_target)
     ordinal = F.binary_cross_entropy_with_logits(outputs["ordinal_logits"], ordinal_target)
-    regression = F.smooth_l1_loss(outputs["perclos"].squeeze(-1), perclos_target)
+    perclos_prediction = outputs["perclos"].squeeze(-1)
+    regression = F.smooth_l1_loss(perclos_prediction, perclos_target)
+    pearson = pearson_correlation_loss(perclos_prediction, perclos_target)
 
     total = (
         classification_weight * classification
         + ordinal_weight * ordinal
         + regression_weight * regression
+        + pearson_weight * pearson
     )
     components = {
         "classification": classification.detach(),
         "ordinal": ordinal.detach(),
         "regression": regression.detach(),
+        "pearson_loss": pearson.detach(),
     }
     return total, components

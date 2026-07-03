@@ -29,7 +29,7 @@ from experiments.train_placeholder import (
 )
 
 
-SUPPORTED_BASELINES = ("svm", "random_forest", "mlp", "gru")
+SUPPORTED_BASELINES = ("svm", "random_forest", "mlp", "gru", "delta_tcn")
 
 
 def flatten_baseline_batch(batch, enabled_modalities=("eeg", "eog")):
@@ -106,6 +106,32 @@ class GRUBaseline(nn.Module):
         return {
             "class_logits": self.classifier(hidden),
             "perclos": self.regressor(hidden),
+        }
+
+
+class DeltaTCNBaseline(nn.Module):
+    def __init__(self, input_dim, hidden_dim=128, dropout=0.1, num_classes=3):
+        super().__init__()
+        self.input_norm = nn.LayerNorm(input_dim)
+        self.projection = nn.Conv1d(input_dim * 3, hidden_dim, kernel_size=1)
+        self.temporal = nn.Conv1d(hidden_dim, hidden_dim, kernel_size=3, padding=1)
+        self.dropout = nn.Dropout(dropout)
+        self.classifier = nn.Linear(hidden_dim * 2, num_classes)
+        self.regressor = nn.Sequential(nn.Linear(hidden_dim * 2, 1), nn.Sigmoid())
+
+    def forward(self, sequence):
+        sequence = self.input_norm(sequence)
+        previous = torch.cat([sequence[:, :1], sequence[:, :-1]], dim=1)
+        next_values = torch.cat([sequence[:, 1:], sequence[:, -1:]], dim=1)
+        sequence = torch.cat([sequence, sequence - previous, next_values - sequence], dim=-1)
+
+        hidden = torch.relu(self.projection(sequence.transpose(1, 2)))
+        hidden = hidden + torch.relu(self.temporal(hidden))
+        pooled = torch.cat([hidden.mean(dim=-1), hidden[:, :, hidden.shape[-1] // 2]], dim=1)
+        pooled = self.dropout(pooled)
+        return {
+            "class_logits": self.classifier(pooled),
+            "perclos": self.regressor(pooled),
         }
 
 
@@ -191,7 +217,7 @@ def _evaluate_deep_model(
 
     with torch.no_grad():
         for batch in loader:
-            if model_name == "gru":
+            if model_name in ("gru", "delta_tcn"):
                 features, class_targets, perclos_targets = sequence_baseline_batch(batch, enabled_modalities)
             else:
                 features, class_targets, perclos_targets = flatten_baseline_batch(batch, enabled_modalities)
@@ -274,6 +300,8 @@ def _run_deep_baseline(
         model = MLPBaseline(flat_dim, hidden_dim=embedding_dim, num_classes=num_classes).to(device)
     elif model_name == "gru":
         model = GRUBaseline(sequence_dim, hidden_dim=embedding_dim, num_classes=num_classes).to(device)
+    elif model_name == "delta_tcn":
+        model = DeltaTCNBaseline(sequence_dim, hidden_dim=embedding_dim, num_classes=num_classes).to(device)
     else:
         raise ValueError(f"unsupported deep baseline: {model_name}")
 
@@ -288,7 +316,7 @@ def _run_deep_baseline(
         totals = {"loss": 0.0, "classification": 0.0, "regression": 0.0}
         steps = 0
         for batch in train_loader:
-            if model_name == "gru":
+            if model_name in ("gru", "delta_tcn"):
                 features, class_targets, perclos_targets = sequence_baseline_batch(batch, enabled_modalities)
             else:
                 features, class_targets, perclos_targets = flatten_baseline_batch(batch, enabled_modalities)
@@ -522,7 +550,7 @@ def run_baseline(
             label_mode,
         )
 
-    if model_name in ("mlp", "gru"):
+    if model_name in ("mlp", "gru", "delta_tcn"):
         return _run_deep_baseline(
             model_name=model_name,
             train_dataset=train_dataset,

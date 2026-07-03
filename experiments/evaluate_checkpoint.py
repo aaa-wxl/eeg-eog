@@ -28,12 +28,27 @@ def _infer_fold_from_run_dir(run_dir):
 def _count_temporal_layers(state_dict, checkpoint_metrics):
     if "temporal_layers" in checkpoint_metrics:
         return int(checkpoint_metrics["temporal_layers"])
+    block_ids = set()
+    for name in state_dict:
+        match = re.match(r"temporal_encoder\.blocks\.(\d+)\.", name)
+        if match:
+            block_ids.add(int(match.group(1)))
+    if block_ids:
+        return len(block_ids)
     layer_ids = set()
     for name in state_dict:
         match = re.match(r"temporal_encoder\.layers\.(\d+)\.", name)
         if match:
             layer_ids.add(int(match.group(1)))
     return len(layer_ids)
+
+
+def _infer_temporal_model(state_dict, checkpoint_metrics):
+    if "temporal_model" in checkpoint_metrics:
+        return str(checkpoint_metrics["temporal_model"])
+    if any(name.startswith("temporal_encoder.blocks.") for name in state_dict):
+        return "delta_gate"
+    return "transformer"
 
 
 def evaluate_checkpoint(
@@ -72,8 +87,10 @@ def evaluate_checkpoint(
     label_mode = str(checkpoint_metrics.get("label_mode", "three_class" if num_classes == 3 else "binary"))
     enabled_modalities = parse_modalities(checkpoint_metrics.get("modalities", "eeg,eog"))
     temporal_layers = _count_temporal_layers(state_dict, checkpoint_metrics)
+    temporal_model = _infer_temporal_model(state_dict, checkpoint_metrics)
     eeg_encoder = str(checkpoint_metrics.get("eeg_encoder", "mlp"))
     loss_mode = str(checkpoint_metrics.get("loss_mode", "full"))
+    pearson_weight = float(checkpoint_metrics.get("pearson_loss_weight", 0.0))
 
     model = ExtensibleHMSTENet(
         sequence_length=sequence_length,
@@ -81,6 +98,7 @@ def evaluate_checkpoint(
         temporal_layers=temporal_layers,
         attention_heads=attention_heads,
         eeg_encoder=eeg_encoder,
+        temporal_model=temporal_model,
         num_classes=num_classes,
     ).to(device)
     model.load_state_dict(state_dict)
@@ -118,6 +136,7 @@ def evaluate_checkpoint(
             device,
             enabled_modalities=enabled_modalities,
             loss_mode=loss_mode,
+            pearson_weight=pearson_weight,
             max_batches=eval_max_batches,
             metric_prefix="val",
             num_classes=num_classes,
@@ -130,6 +149,7 @@ def evaluate_checkpoint(
             device,
             enabled_modalities=enabled_modalities,
             loss_mode=loss_mode,
+            pearson_weight=pearson_weight,
             max_batches=eval_max_batches,
             metric_prefix="test",
             num_classes=num_classes,
@@ -143,6 +163,8 @@ def evaluate_checkpoint(
             "selection_metric": str(checkpoint.get("selection_metric", metrics.get("selection_metric", "val_loss"))),
             "label_mode": label_mode,
             "num_classes": num_classes,
+            "temporal_model": temporal_model,
+            "pearson_loss_weight": pearson_weight,
             "fold": fold,
             "validation_fold": validation_dataset.validation_fold,
             "split_strategy": split_strategy,

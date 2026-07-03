@@ -20,7 +20,7 @@ from model.data_processing import (
     SyntheticSeedVIGSequenceDataset,
     label_mode_num_classes,
 )
-from model.flexible_network import EEG_ENCODER_CHOICES, ExtensibleHMSTENet
+from model.flexible_network import EEG_ENCODER_CHOICES, TEMPORAL_MODEL_CHOICES, ExtensibleHMSTENet
 from model.training_utils import (
     LOSS_MODE_WEIGHTS,
     apply_auxiliary_modality_dropout,
@@ -83,8 +83,8 @@ def _format_loss_weights(loss_mode):
     return ",".join(str(value) for value in resolve_loss_weights(loss_mode))
 
 
-def _temporal_transformer_enabled(temporal_layers):
-    return temporal_layers > 0
+def _temporal_transformer_enabled(temporal_layers, temporal_model="transformer"):
+    return temporal_layers > 0 and temporal_model == "transformer"
 
 
 def _make_run_dir(run_dir, data_mode):
@@ -200,6 +200,7 @@ def _evaluate(
     device,
     enabled_modalities,
     loss_mode,
+    pearson_weight=0.0,
     max_batches=None,
     metric_prefix="test",
     num_classes=None,
@@ -207,7 +208,13 @@ def _evaluate(
     was_training = model.training
     model.eval()
 
-    totals = {"loss": 0.0, "classification": 0.0, "ordinal": 0.0, "regression": 0.0}
+    totals = {
+        "loss": 0.0,
+        "classification": 0.0,
+        "ordinal": 0.0,
+        "regression": 0.0,
+        "pearson_loss": 0.0,
+    }
     class_predictions = []
     class_targets = []
     perclos_predictions = []
@@ -221,7 +228,12 @@ def _evaluate(
             outputs = model(batch["modalities"], modality_mask=batch["modality_mask"])
             if num_classes is None:
                 num_classes = int(outputs["class_logits"].shape[-1])
-            loss, components = multitask_loss(outputs, batch["targets"], loss_mode=loss_mode)
+            loss, components = multitask_loss(
+                outputs,
+                batch["targets"],
+                loss_mode=loss_mode,
+                pearson_weight=pearson_weight,
+            )
 
             totals["loss"] += float(loss.detach().cpu())
             for name, value in components.items():
@@ -261,6 +273,7 @@ def _evaluate(
         f"{metric_prefix}_classification": averaged["classification"],
         f"{metric_prefix}_ordinal": averaged["ordinal"],
         f"{metric_prefix}_regression": averaged["regression"],
+        f"{metric_prefix}_pearson_loss": averaged["pearson_loss"],
         f"{metric_prefix}_accuracy": classification["accuracy"],
         f"{metric_prefix}_macro_f1": classification["macro_f1"],
         f"{metric_prefix}_balanced_accuracy": classification["balanced_accuracy"],
@@ -302,7 +315,9 @@ def _run_training_loop(
     early_stopping_min_delta=0.0,
     enabled_modalities=("eeg", "eog"),
     loss_mode="full",
+    pearson_weight=0.0,
     eeg_encoder="mlp",
+    temporal_model="transformer",
     label_mode="three_class",
     num_classes=3,
 ):
@@ -333,6 +348,7 @@ def _run_training_loop(
         temporal_layers=temporal_layers,
         attention_heads=attention_heads,
         eeg_encoder=eeg_encoder,
+        temporal_model=temporal_model,
         num_classes=num_classes,
     ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
@@ -346,7 +362,13 @@ def _run_training_loop(
     last_metrics = None
     model.train()
     for epoch in range(epochs):
-        totals = {"loss": 0.0, "classification": 0.0, "ordinal": 0.0, "regression": 0.0}
+        totals = {
+            "loss": 0.0,
+            "classification": 0.0,
+            "ordinal": 0.0,
+            "regression": 0.0,
+            "pearson_loss": 0.0,
+        }
         epoch_steps = 0
         for batch in loader:
             batch = _select_batch_modalities(batch, enabled_modalities)
@@ -355,7 +377,12 @@ def _run_training_loop(
             batch = _move_to_device(batch, device)
 
             outputs = model(batch["modalities"], modality_mask=batch["modality_mask"])
-            loss, components = multitask_loss(outputs, batch["targets"], loss_mode=loss_mode)
+            loss, components = multitask_loss(
+                outputs,
+                batch["targets"],
+                loss_mode=loss_mode,
+                pearson_weight=pearson_weight,
+            )
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -381,6 +408,7 @@ def _run_training_loop(
                 device,
                 enabled_modalities=enabled_modalities,
                 loss_mode=loss_mode,
+                pearson_weight=pearson_weight,
                 max_batches=eval_max_batches,
                 metric_prefix="val",
                 num_classes=num_classes,
@@ -406,6 +434,7 @@ def _run_training_loop(
             "classification": epoch_metrics["classification"],
             "ordinal": epoch_metrics["ordinal"],
             "regression": epoch_metrics["regression"],
+            "pearson_loss": epoch_metrics["pearson_loss"],
             "learning_rate": optimizer.param_groups[0]["lr"],
             "steps": epoch_steps,
             "best_loss": best_loss,
@@ -418,8 +447,13 @@ def _run_training_loop(
         row["modalities"] = ",".join(enabled_modalities)
         row["loss_mode"] = loss_mode
         row["loss_weights"] = _format_loss_weights(loss_mode)
+        row["pearson_loss_weight"] = pearson_weight
         row["temporal_layers"] = temporal_layers
-        row["temporal_transformer_enabled"] = _temporal_transformer_enabled(temporal_layers)
+        row["temporal_transformer_enabled"] = _temporal_transformer_enabled(
+            temporal_layers,
+            temporal_model,
+        )
+        row["temporal_model"] = temporal_model
         row["eeg_encoder"] = eeg_encoder
         row["label_mode"] = label_mode
         row["num_classes"] = num_classes
@@ -441,6 +475,7 @@ def _run_training_loop(
             writer.add_scalar("Loss/classification", epoch_metrics["classification"], epoch + 1)
             writer.add_scalar("Loss/ordinal", epoch_metrics["ordinal"], epoch + 1)
             writer.add_scalar("Loss/regression", epoch_metrics["regression"], epoch + 1)
+            writer.add_scalar("Loss/pearson", epoch_metrics["pearson_loss"], epoch + 1)
             writer.add_scalar("LearningRate", optimizer.param_groups[0]["lr"], epoch + 1)
             writer.add_scalar("EarlyStopping/best_loss", best_loss, epoch + 1)
             writer.add_scalar("EarlyStopping/epochs_without_improvement", epochs_without_improvement, epoch + 1)
@@ -474,6 +509,7 @@ def _run_training_loop(
                     device,
                     enabled_modalities=enabled_modalities,
                     loss_mode=loss_mode,
+                    pearson_weight=pearson_weight,
                     max_batches=eval_max_batches,
                     metric_prefix="val",
                     num_classes=num_classes,
@@ -487,6 +523,7 @@ def _run_training_loop(
                     device,
                     enabled_modalities=enabled_modalities,
                     loss_mode=loss_mode,
+                    pearson_weight=pearson_weight,
                     max_batches=eval_max_batches,
                     metric_prefix="test",
                     num_classes=num_classes,
@@ -505,8 +542,13 @@ def _run_training_loop(
             "modalities": ",".join(enabled_modalities),
             "loss_mode": loss_mode,
             "loss_weights": _format_loss_weights(loss_mode),
+            "pearson_loss_weight": pearson_weight,
             "temporal_layers": temporal_layers,
-            "temporal_transformer_enabled": _temporal_transformer_enabled(temporal_layers),
+            "temporal_transformer_enabled": _temporal_transformer_enabled(
+                temporal_layers,
+                temporal_model,
+            ),
+            "temporal_model": temporal_model,
             "eeg_encoder": eeg_encoder,
             "label_mode": label_mode,
             "num_classes": num_classes,
@@ -538,7 +580,9 @@ def run_placeholder_training(
     early_stopping_min_delta=0.0,
     enabled_modalities=("eeg", "eog"),
     loss_mode="full",
+    pearson_weight=0.0,
     eeg_encoder="mlp",
+    temporal_model="transformer",
     label_mode="three_class",
 ):
     num_classes = label_mode_num_classes(label_mode)
@@ -570,7 +614,9 @@ def run_placeholder_training(
         early_stopping_min_delta=early_stopping_min_delta,
         enabled_modalities=enabled_modalities,
         loss_mode=loss_mode,
+        pearson_weight=pearson_weight,
         eeg_encoder=eeg_encoder,
+        temporal_model=temporal_model,
         label_mode=label_mode,
         num_classes=num_classes,
     )
@@ -607,7 +653,9 @@ def run_training(
     early_stopping_min_delta=0.0,
     enabled_modalities=("eeg", "eog"),
     loss_mode="full",
+    pearson_weight=0.0,
     eeg_encoder="mlp",
+    temporal_model="transformer",
     label_mode="three_class",
 ):
     enabled_modalities = parse_modalities(enabled_modalities)
@@ -690,7 +738,9 @@ def run_training(
         early_stopping_min_delta=early_stopping_min_delta,
         enabled_modalities=enabled_modalities,
         loss_mode=loss_mode,
+        pearson_weight=pearson_weight,
         eeg_encoder=eeg_encoder,
+        temporal_model=temporal_model,
         label_mode=label_mode,
         num_classes=num_classes,
     )
@@ -710,6 +760,7 @@ def main():
     parser.add_argument("--temporal-layers", type=int, default=1)
     parser.add_argument("--eog-dropout", type=float, default=0.2)
     parser.add_argument("--learning-rate", type=float, default=1e-3)
+    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--max-batches", type=int, default=None)
     parser.add_argument("--eval-max-batches", type=int, default=None)
     parser.add_argument("--split", choices=("all", "train", "val", "test"), default="train")
@@ -726,7 +777,9 @@ def main():
     parser.add_argument("--eog-method", default="features_table_ica")
     parser.add_argument("--modalities", default="eeg,eog")
     parser.add_argument("--loss-mode", choices=tuple(LOSS_MODE_WEIGHTS.keys()), default="full")
+    parser.add_argument("--pearson-loss-weight", type=float, default=0.0)
     parser.add_argument("--eeg-encoder", choices=EEG_ENCODER_CHOICES, default="mlp")
+    parser.add_argument("--temporal-model", choices=TEMPORAL_MODEL_CHOICES, default="transformer")
     parser.add_argument("--label-mode", choices=LABEL_MODE_CHOICES, default="three_class")
     parser.add_argument("--run-dir", default=None)
     parser.add_argument("--tensorboard", action="store_true")
@@ -748,6 +801,7 @@ def main():
         temporal_layers=args.temporal_layers,
         eog_dropout=args.eog_dropout,
         learning_rate=args.learning_rate,
+        seed=args.seed,
         max_batches=args.max_batches,
         eval_max_batches=args.eval_max_batches,
         split=args.split,
@@ -760,7 +814,9 @@ def main():
         eog_method=args.eog_method,
         enabled_modalities=parse_modalities(args.modalities),
         loss_mode=args.loss_mode,
+        pearson_weight=args.pearson_loss_weight,
         eeg_encoder=args.eeg_encoder,
+        temporal_model=args.temporal_model,
         label_mode=args.label_mode,
         run_dir=args.run_dir,
         tensorboard=args.tensorboard,

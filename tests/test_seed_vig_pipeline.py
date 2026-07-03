@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 import json
+from argparse import Namespace
 from pathlib import Path
 
 import torch
@@ -17,7 +18,12 @@ from model.data_processing import (
     perclos_to_vigilance_class,
     summarize_seed_vig_dataset,
 )
-from model.flexible_network import ChannelFrequencyEEGEncoder, ExtensibleHMSTENet
+from model.flexible_network import (
+    ChannelFrequencyEEGEncoder,
+    ExtensibleHMSTENet,
+    GraphEEGEncoder,
+    TemporalDeltaGateEncoder,
+)
 from model.training_utils import apply_auxiliary_modality_dropout, multitask_loss, resolve_loss_weights
 from experiments.train_placeholder import _classification_metrics, run_placeholder_training, run_training
 from experiments.train_placeholder import parse_modalities
@@ -311,6 +317,38 @@ class ExtensibleHMSTENetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             encoder(torch.randn(2, 21, 25))
 
+    def test_graph_eeg_encoder_returns_temporal_embeddings(self):
+        encoder = GraphEEGEncoder(
+            channels=21,
+            freq_bins=25,
+            embedding_dim=32,
+            dropout=0.0,
+        )
+        eeg = torch.randn(2, 4, 21, 25)
+
+        embeddings = encoder(eeg)
+
+        self.assertEqual(tuple(embeddings.shape), (2, 4, 32))
+        adjacency = encoder.normalized_adjacency()
+        self.assertEqual(tuple(adjacency.shape), (21, 21))
+        self.assertTrue(torch.allclose(adjacency.sum(dim=-1), torch.ones(21), atol=1e-5))
+        with self.assertRaises(ValueError):
+            encoder(torch.randn(2, 21, 25))
+
+    def test_temporal_delta_gate_encoder_returns_sequence_embeddings(self):
+        encoder = TemporalDeltaGateEncoder(
+            embedding_dim=32,
+            num_layers=1,
+            dropout=0.0,
+        )
+        embeddings = torch.randn(2, 4, 32)
+
+        temporal = encoder(embeddings)
+
+        self.assertEqual(tuple(temporal.shape), (2, 4, 32))
+        with self.assertRaises(ValueError):
+            encoder(torch.randn(2, 32))
+
     def test_model_forward_returns_multitask_outputs_for_eeg_eog_batch(self):
         dataset = SyntheticSeedVIGSequenceDataset(
             subjects=1,
@@ -378,6 +416,41 @@ class ExtensibleHMSTENetTests(unittest.TestCase):
 
         self.assertEqual(tuple(outputs["class_logits"].shape), (1, 3))
         self.assertEqual(model.eeg_encoder_name, "channel_frequency")
+
+    def test_model_forward_supports_graph_eeg_encoder_and_delta_gate_temporal_model(self):
+        dataset = SyntheticSeedVIGSequenceDataset(
+            subjects=1,
+            windows_per_subject=5,
+            sequence_length=4,
+            seed=16,
+        )
+        sample = dataset[0]
+        model = ExtensibleHMSTENet(
+            eeg_channels=21,
+            eeg_freq_bins=25,
+            eog_features=36,
+            sequence_length=4,
+            embedding_dim=32,
+            temporal_layers=1,
+            attention_heads=4,
+            eeg_encoder="graph",
+            temporal_model="delta_gate",
+        )
+
+        outputs = model(
+            {
+                "eeg": sample["modalities"]["eeg"].unsqueeze(0),
+                "eog": sample["modalities"]["eog"].unsqueeze(0),
+            },
+            modality_mask={
+                "eeg": sample["modality_mask"]["eeg"].unsqueeze(0),
+                "eog": sample["modality_mask"]["eog"].unsqueeze(0),
+            },
+        )
+
+        self.assertEqual(tuple(outputs["class_logits"].shape), (1, 3))
+        self.assertEqual(model.eeg_encoder_name, "graph")
+        self.assertEqual(model.temporal_model_name, "delta_gate")
 
     def test_model_forward_supports_eog_only_ablation(self):
         dataset = SyntheticSeedVIGSequenceDataset(
@@ -500,6 +573,7 @@ class TrainingUtilityTests(unittest.TestCase):
         self.assertEqual(resolve_loss_weights("classification"), (1.0, 0.0, 0.0))
         self.assertEqual(resolve_loss_weights("classification_ordinal"), (1.0, 0.5, 0.0))
         self.assertEqual(resolve_loss_weights("classification_regression"), (1.0, 0.0, 0.5))
+        self.assertEqual(resolve_loss_weights("ordinal_regression"), (0.0, 0.5, 0.5))
         self.assertEqual(resolve_loss_weights("full"), (1.0, 0.5, 0.5))
         self.assertAlmostEqual(
             float(classification_loss.detach()),
@@ -510,6 +584,30 @@ class TrainingUtilityTests(unittest.TestCase):
         self.assertIn("ordinal", full_components)
         with self.assertRaises(ValueError):
             resolve_loss_weights("unknown")
+
+    def test_multitask_loss_can_add_pearson_correlation_term(self):
+        outputs = {
+            "class_logits": torch.tensor([[2.0, 0.0, -1.0], [0.0, 2.0, -1.0]]),
+            "ordinal_logits": torch.tensor([[2.0, -2.0], [2.0, 2.0]]),
+            "perclos": torch.tensor([[0.2], [0.8]]),
+        }
+        targets = {
+            "class": torch.tensor([0, 1]),
+            "ordinal": torch.tensor([[0.0, 0.0], [1.0, 0.0]]),
+            "perclos": torch.tensor([0.8, 0.2]),
+        }
+
+        base_loss, _ = multitask_loss(outputs, targets, loss_mode="full")
+        pearson_loss, components = multitask_loss(
+            outputs,
+            targets,
+            loss_mode="full",
+            pearson_weight=0.25,
+        )
+
+        self.assertIn("pearson_loss", components)
+        self.assertAlmostEqual(float(components["pearson_loss"]), 2.0, places=5)
+        self.assertAlmostEqual(float(pearson_loss - base_loss), 0.5, places=5)
 
 
 class PlaceholderTrainingScriptTests(unittest.TestCase):
@@ -704,6 +802,32 @@ class PlaceholderTrainingScriptTests(unittest.TestCase):
         self.assertEqual(metrics["loss_mode"], "classification")
         self.assertEqual(metrics["loss_weights"], "1.0,0.0,0.0")
 
+    def test_training_runs_ordinal_regression_loss_ablation_on_real_data_subset(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            metrics = run_training(
+                data_mode="seed_vig",
+                data_root=DATA_ROOT,
+                epochs=1,
+                sequence_length=4,
+                batch_size=2,
+                embedding_dim=16,
+                attention_heads=4,
+                max_batches=1,
+                eval_max_batches=1,
+                split="train",
+                eval_split="test",
+                fold=0,
+                loss_mode="ordinal_regression",
+                pearson_weight=0.1,
+                run_dir=Path(temp_dir) / "seed_vig_ord_reg",
+                seed=46,
+            )
+
+        self.assertIn("test_accuracy", metrics)
+        self.assertEqual(metrics["loss_mode"], "ordinal_regression")
+        self.assertEqual(metrics["loss_weights"], "0.0,0.5,0.5")
+        self.assertEqual(metrics["pearson_loss_weight"], 0.1)
+
     def test_training_records_temporal_transformer_disabled_ablation(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             metrics = run_training(
@@ -750,6 +874,68 @@ class PlaceholderTrainingScriptTests(unittest.TestCase):
 
         self.assertIn("test_accuracy", metrics)
         self.assertEqual(metrics["eeg_encoder"], "channel_frequency")
+
+    def test_training_records_graph_eeg_encoder_and_delta_gate_temporal_model(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            metrics = run_training(
+                data_mode="seed_vig",
+                data_root=DATA_ROOT,
+                epochs=1,
+                sequence_length=4,
+                batch_size=2,
+                embedding_dim=16,
+                attention_heads=4,
+                max_batches=1,
+                eval_max_batches=1,
+                split="train",
+                eval_split="test",
+                fold=0,
+                eeg_encoder="graph",
+                temporal_model="delta_gate",
+                run_dir=Path(temp_dir) / "seed_vig_graph_delta",
+                seed=57,
+            )
+
+        self.assertIn("test_accuracy", metrics)
+        self.assertEqual(metrics["eeg_encoder"], "graph")
+        self.assertEqual(metrics["temporal_model"], "delta_gate")
+        self.assertFalse(metrics["temporal_transformer_enabled"])
+
+    def test_evaluate_checkpoint_restores_graph_delta_gate_model(self):
+        from experiments.evaluate_checkpoint import evaluate_checkpoint
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            run_dir = Path(temp_dir) / "seed_vig_graph_delta_eval"
+            run_training(
+                data_mode="seed_vig",
+                data_root=DATA_ROOT,
+                epochs=1,
+                sequence_length=4,
+                batch_size=2,
+                embedding_dim=16,
+                attention_heads=4,
+                max_batches=1,
+                eval_max_batches=1,
+                split="train",
+                eval_split="test",
+                fold=0,
+                eeg_encoder="graph",
+                temporal_model="delta_gate",
+                run_dir=run_dir,
+                seed=59,
+            )
+
+            metrics = evaluate_checkpoint(
+                run_dir=run_dir,
+                data_root=DATA_ROOT,
+                batch_size=2,
+                fold=0,
+                eval_max_batches=1,
+            )
+
+        self.assertIn("test_accuracy", metrics)
+        self.assertEqual(metrics["eeg_encoder"], "graph")
+        self.assertEqual(metrics["temporal_model"], "delta_gate")
 
     def test_seed_vig_training_runs_one_epoch_on_real_data_subset(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -978,6 +1164,92 @@ class FoldSummaryScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("baseline_model: mlp", result.stdout)
         self.assertIn("test_accuracy:", result.stdout)
+
+    def test_delta_tcn_baseline_runs_one_epoch_on_synthetic_data(self):
+        from experiments.train_baselines import run_baseline
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            metrics = run_baseline(
+                model_name="delta_tcn",
+                data_mode="synthetic",
+                epochs=1,
+                subjects=2,
+                windows_per_subject=7,
+                sequence_length=4,
+                batch_size=2,
+                embedding_dim=16,
+                max_batches=1,
+                eval_max_batches=1,
+                run_dir=Path(temp_dir) / "baseline_delta_tcn",
+                seed=56,
+            )
+
+        self.assertEqual(metrics["baseline_model"], "delta_tcn")
+        self.assertIn("test_accuracy", metrics)
+        self.assertIn("test_pearson", metrics)
+
+    def test_ablation_suite_lists_core_paper_variants(self):
+        from experiments.ablation_suite import make_ablation_specs
+
+        specs = make_ablation_specs()
+
+        expected = {
+            "full_model",
+            "no_temporal_transformer",
+            "delta_gate",
+            "eeg_only",
+            "eog_only",
+            "no_modality_dropout",
+            "no_ordinal_head",
+            "no_classification_head",
+            "random_forest",
+            "delta_tcn",
+            "repaired_hmstenet",
+        }
+        self.assertEqual(expected, set(specs))
+        self.assertEqual(specs["no_temporal_transformer"]["args"]["temporal_layers"], 0)
+        self.assertEqual(specs["delta_gate"]["args"]["temporal_model"], "delta_gate")
+        self.assertEqual(specs["no_ordinal_head"]["args"]["loss_mode"], "classification_regression")
+        self.assertEqual(specs["no_classification_head"]["args"]["loss_mode"], "ordinal_regression")
+        self.assertEqual(specs["delta_tcn"]["runner"], "baseline")
+
+    def test_ablation_suite_adds_split_strategy_to_non_default_run_dirs(self):
+        from experiments.ablation_suite import build_command, make_ablation_specs
+
+        specs = make_ablation_specs()
+        args = Namespace(
+            data_root=DATA_ROOT,
+            run_root=Path(tempfile.gettempdir()) / "hmstenet_runs",
+            repaired_run_root=Path(tempfile.gettempdir()) / "hmstenet_repaired_runs",
+            epochs=1,
+            sequence_length=8,
+            batch_size=16,
+            embedding_dim=64,
+            attention_heads=4,
+            eog_dropout=0.2,
+            pearson_loss_weight=0.1,
+            learning_rate=1e-3,
+            seed=0,
+            max_batches=None,
+            eval_max_batches=None,
+            split_strategy="group_subject",
+            validation_fold=None,
+            label_mode="three_class",
+            random_forest_estimators=200,
+            early_stopping_patience=5,
+            early_stopping_min_delta=0.0001,
+            device="cpu",
+            tensorboard=False,
+        )
+
+        command = build_command(specs["delta_gate"], args, fold=0)
+
+        self.assertIn("paper_delta_gate_group_subject_f0", " ".join(str(part) for part in command))
+
+        args.split_strategy = "within_experiment_5fold"
+        command = build_command(specs["delta_gate"], args, fold=0)
+
+        self.assertIn("paper_delta_gate_f0", " ".join(str(part) for part in command))
 
     def test_binary_mlp_baseline_runs_one_epoch_on_synthetic_data(self):
         from experiments.train_baselines import run_baseline

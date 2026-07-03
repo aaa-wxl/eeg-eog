@@ -2,7 +2,8 @@ import torch
 import torch.nn as nn
 
 
-EEG_ENCODER_CHOICES = ("mlp", "channel_frequency")
+EEG_ENCODER_CHOICES = ("mlp", "channel_frequency", "graph")
+TEMPORAL_MODEL_CHOICES = ("transformer", "delta_gate")
 
 
 class EEGFeatureEncoder(nn.Module):
@@ -117,6 +118,66 @@ class ChannelFrequencyEEGEncoder(nn.Module):
         return self.output_projection(window_embeddings)
 
 
+class GraphEEGEncoder(nn.Module):
+    """EEG encoder with learnable channel graph mixing and attentive readout."""
+
+    def __init__(
+        self,
+        channels=21,
+        freq_bins=25,
+        embedding_dim=128,
+        dropout=0.1,
+    ):
+        super().__init__()
+        self.channels = channels
+        self.freq_bins = freq_bins
+        self.embedding_dim = embedding_dim
+        self.frequency_projection = nn.Sequential(
+            nn.LayerNorm(freq_bins),
+            nn.Linear(freq_bins, embedding_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+        self.channel_adjacency_logits = nn.Parameter(torch.eye(channels) * 4.0)
+        self.graph_update = nn.Sequential(
+            nn.LayerNorm(embedding_dim),
+            nn.Linear(embedding_dim, embedding_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(embedding_dim, embedding_dim),
+        )
+        self.readout_scorer = nn.Linear(embedding_dim, 1)
+        self.output_projection = nn.Sequential(
+            nn.LayerNorm(embedding_dim),
+            nn.Linear(embedding_dim, embedding_dim),
+        )
+
+    def normalized_adjacency(self):
+        return torch.softmax(self.channel_adjacency_logits, dim=-1)
+
+    def forward(self, eeg):
+        if eeg.ndim != 4:
+            raise ValueError("eeg must have shape [batch, time, channels, freq_bins]")
+        if eeg.shape[-2:] != (self.channels, self.freq_bins):
+            raise ValueError(
+                "eeg shape mismatch: expected last dims "
+                f"{(self.channels, self.freq_bins)}, got {tuple(eeg.shape[-2:])}"
+            )
+
+        channel_tokens = self.frequency_projection(eeg)
+        adjacency = self.normalized_adjacency().to(
+            device=channel_tokens.device,
+            dtype=channel_tokens.dtype,
+        )
+        graph_tokens = torch.einsum("ij,btjd->btid", adjacency, channel_tokens)
+        graph_tokens = channel_tokens + self.graph_update(graph_tokens)
+
+        readout_scores = self.readout_scorer(graph_tokens).squeeze(-1)
+        readout_weights = torch.softmax(readout_scores, dim=-1)
+        window_embeddings = torch.sum(graph_tokens * readout_weights.unsqueeze(-1), dim=2)
+        return self.output_projection(window_embeddings)
+
+
 class VectorFeatureEncoder(nn.Module):
     def __init__(self, input_dim, embedding_dim=128):
         super().__init__()
@@ -139,6 +200,69 @@ class VectorFeatureEncoder(nn.Module):
         return self.encoder(values)
 
 
+class TemporalDeltaGateBlock(nn.Module):
+    def __init__(self, embedding_dim=128, dropout=0.1):
+        super().__init__()
+        self.delta_projection = nn.Sequential(
+            nn.LayerNorm(embedding_dim * 3),
+            nn.Linear(embedding_dim * 3, embedding_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+        self.gate_projection = nn.Linear(embedding_dim * 3, embedding_dim)
+        self.depthwise_conv = nn.Conv1d(
+            embedding_dim,
+            embedding_dim,
+            kernel_size=3,
+            padding=1,
+            groups=embedding_dim,
+        )
+        self.pointwise_conv = nn.Conv1d(embedding_dim, embedding_dim, kernel_size=1)
+        self.dropout = nn.Dropout(dropout)
+        self.norm = nn.LayerNorm(embedding_dim)
+
+    def forward(self, embeddings):
+        deltas = embeddings[:, 1:, :] - embeddings[:, :-1, :]
+        deltas = torch.cat([torch.zeros_like(embeddings[:, :1, :]), deltas], dim=1)
+        delta_features = torch.cat(
+            [embeddings, torch.relu(deltas), torch.relu(-deltas)],
+            dim=-1,
+        )
+
+        candidate = self.delta_projection(delta_features)
+        gate = torch.sigmoid(self.gate_projection(delta_features))
+        gated = embeddings + gate * candidate
+
+        temporal = self.depthwise_conv(gated.transpose(1, 2))
+        temporal = self.pointwise_conv(temporal).transpose(1, 2)
+        return self.norm(gated + self.dropout(temporal))
+
+
+class TemporalDeltaGateEncoder(nn.Module):
+    """Temporal encoder that exposes first-order fatigue trajectory changes."""
+
+    def __init__(self, embedding_dim=128, num_layers=1, dropout=0.1):
+        super().__init__()
+        if num_layers < 0:
+            raise ValueError("num_layers must be greater than or equal to 0")
+        self.embedding_dim = embedding_dim
+        self.blocks = nn.ModuleList(
+            [TemporalDeltaGateBlock(embedding_dim, dropout=dropout) for _ in range(num_layers)]
+        )
+
+    def forward(self, embeddings):
+        if embeddings.ndim != 3:
+            raise ValueError("temporal embeddings must have shape [batch, time, embedding_dim]")
+        if embeddings.shape[-1] != self.embedding_dim:
+            raise ValueError(
+                f"embedding shape mismatch: expected {self.embedding_dim}, got {embeddings.shape[-1]}"
+            )
+        output = embeddings
+        for block in self.blocks:
+            output = block(output)
+        return output
+
+
 class ExtensibleHMSTENet(nn.Module):
     """HMS-TENet-inspired EEG+EOG model with future optional modality slots."""
 
@@ -153,6 +277,7 @@ class ExtensibleHMSTENet(nn.Module):
         attention_heads=4,
         dropout=0.1,
         eeg_encoder="mlp",
+        temporal_model="transformer",
         num_classes=3,
     ):
         super().__init__()
@@ -162,6 +287,8 @@ class ExtensibleHMSTENet(nn.Module):
             raise ValueError("temporal_layers must be greater than or equal to 0")
         if eeg_encoder not in EEG_ENCODER_CHOICES:
             raise ValueError(f"eeg_encoder must be one of: {EEG_ENCODER_CHOICES}")
+        if temporal_model not in TEMPORAL_MODEL_CHOICES:
+            raise ValueError(f"temporal_model must be one of: {TEMPORAL_MODEL_CHOICES}")
         if num_classes < 2:
             raise ValueError("num_classes must be at least 2")
 
@@ -169,6 +296,7 @@ class ExtensibleHMSTENet(nn.Module):
         self.embedding_dim = embedding_dim
         self.temporal_layers = temporal_layers
         self.eeg_encoder_name = eeg_encoder
+        self.temporal_model_name = temporal_model
         self.num_classes = int(num_classes)
         if eeg_encoder == "channel_frequency":
             eeg_module = ChannelFrequencyEEGEncoder(
@@ -176,6 +304,13 @@ class ExtensibleHMSTENet(nn.Module):
                 eeg_freq_bins,
                 embedding_dim,
                 attention_heads=attention_heads,
+                dropout=dropout,
+            )
+        elif eeg_encoder == "graph":
+            eeg_module = GraphEEGEncoder(
+                eeg_channels,
+                eeg_freq_bins,
+                embedding_dim,
                 dropout=dropout,
             )
         else:
@@ -195,7 +330,7 @@ class ExtensibleHMSTENet(nn.Module):
         )
         self.position_embedding = nn.Parameter(torch.zeros(1, sequence_length, embedding_dim))
 
-        if temporal_layers > 0:
+        if temporal_layers > 0 and temporal_model == "transformer":
             encoder_layer = nn.TransformerEncoderLayer(
                 d_model=embedding_dim,
                 nhead=attention_heads,
@@ -205,6 +340,12 @@ class ExtensibleHMSTENet(nn.Module):
                 activation="gelu",
             )
             self.temporal_encoder = nn.TransformerEncoder(encoder_layer, num_layers=temporal_layers)
+        elif temporal_layers > 0 and temporal_model == "delta_gate":
+            self.temporal_encoder = TemporalDeltaGateEncoder(
+                embedding_dim=embedding_dim,
+                num_layers=temporal_layers,
+                dropout=dropout,
+            )
         else:
             self.temporal_encoder = nn.Identity()
 
