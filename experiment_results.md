@@ -26,7 +26,7 @@
 - test set：只在训练完成后最终评估
 - folds：0-4，表中为 mean +/- std
 
-## 主结果：within-experiment 5-fold
+## 旧版主结果：within-experiment 5-fold
 
 | 方法 | 运行前缀 | Accuracy (%) | Macro-F1 (%) | MAE | RMSE | Pearson |
 |---|---|---:|---:|---:|---:|---:|
@@ -34,7 +34,20 @@
 | Repaired HMS-TENet | `runs/paper_repaired_hmstenet_f` | 66.37 +/- 3.04 | 65.08 +/- 3.47 | 0.2292 +/- 0.0207 | 0.3097 +/- 0.0184 | 0.5706 +/- 0.0535 |
 | Ours: concat + 1-layer Transformer + regression | `runs/paper_concat_regression_clean_f` | 74.80 +/- 6.68 | 75.91 +/- 5.94 | **0.0996 +/- 0.0149** | **0.1346 +/- 0.0174** | **0.8639 +/- 0.0468** |
 
-结论：Random Forest 的阈值化分类 accuracy 略高，但连续 PERCLOS 估计明显弱于本文模型。本文模型的主张应放在连续估计上，而不是声称分类 accuracy 最优。
+说明：这里的 Random Forest 是早期分类基线，连续值由类别近似映射得到，不应作为最终纯回归主表的核心对比。
+
+## 纯回归对比实验：within-experiment 5-fold
+
+| 方法 | 运行前缀 | Accuracy (%) | Macro-F1 (%) | MAE | RMSE | Pearson |
+|---|---|---:|---:|---:|---:|---:|
+| Ridge regression | `runs/paper_regression_baseline_ridge_f` | 76.53 +/- 4.06 | 76.50 +/- 5.11 | 0.1056 +/- 0.0069 | 0.1360 +/- 0.0093 | 0.8575 +/- 0.0393 |
+| Random Forest regression | `runs/paper_regression_baseline_random_forest_f` | **76.98 +/- 9.72** | **77.66 +/- 8.41** | **0.0925 +/- 0.0201** | **0.1226 +/- 0.0214** | **0.8866 +/- 0.0561** |
+| MLP regression | `runs/paper_regression_baseline_mlp_f` | 69.59 +/- 3.54 | 69.54 +/- 4.65 | 0.1218 +/- 0.0152 | 0.1727 +/- 0.0208 | 0.7933 +/- 0.0507 |
+| GRU regression | `runs/paper_regression_baseline_gru_f` | 74.04 +/- 1.75 | 74.12 +/- 2.16 | 0.1076 +/- 0.0078 | 0.1563 +/- 0.0113 | 0.8059 +/- 0.0442 |
+| Delta-TCN regression | `runs/paper_regression_baseline_delta_tcn_f` | 74.03 +/- 5.82 | 74.83 +/- 5.03 | 0.1066 +/- 0.0147 | 0.1500 +/- 0.0143 | 0.8207 +/- 0.0581 |
+| Ours: concat + 1-layer Transformer + regression | `runs/paper_concat_regression_clean_f` | 74.80 +/- 6.68 | 75.91 +/- 5.94 | 0.0996 +/- 0.0149 | 0.1346 +/- 0.0174 | 0.8639 +/- 0.0468 |
+
+结论：Random Forest regression 是 within-experiment 下最强的传统基线，主模型不能写成“全面优于传统方法”。更稳的论文表述是：本文模型优于 MLP/GRU/Delta-TCN 等深度时序基线，并接近 Ridge regression；但浅层树模型在同被试/同实验分布下仍有优势，说明 SEED-VIG 官方特征中存在较强的非深度可利用结构。
 
 ## 纯回归主线消融
 

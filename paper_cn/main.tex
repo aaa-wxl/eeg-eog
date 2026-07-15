@@ -24,7 +24,7 @@
 \maketitle
 
 \begin{abstract}
-驾驶警觉度是随时间连续变化的生理状态，将其直接离散化为少数类别容易损失 PERCLOS 标签中的细粒度信息。针对这一问题，本文基于 SEED-VIG 数据集研究 EEG-EOG 多模态融合与短时序 Transformer 对连续驾驶警觉度估计的作用。模型以官方预处理后的 EEG 频域特征和 EOG 特征为输入，采用模态编码、拼接融合和一层 Temporal Transformer 建模连续时间窗口之间的依赖关系。训练阶段仅优化连续 PERCLOS 回归损失，分类指标由预测 PERCLOS 按阈值离散化后计算。在 within-experiment 5-fold 设置下，主模型取得 0.0996 MAE、0.1346 RMSE 和 0.8639 Pearson，优于 Random Forest 和 repaired HMS-TENet 在连续估计指标上的结果。消融实验表明，EEG 是主要有效模态，EOG 可提供辅助信息；一层 Transformer 已能在 $T=8$ 的短序列中获得稳定结果，更深层数未带来稳定收益。
+驾驶警觉度是随时间连续变化的生理状态，将其直接离散化为少数类别容易损失 PERCLOS 标签中的细粒度信息。针对这一问题，本文基于 SEED-VIG 数据集研究 EEG-EOG 多模态融合与短时序 Transformer 对连续驾驶警觉度估计的作用。模型以官方预处理后的 EEG 频域特征和 EOG 特征为输入，采用模态编码、拼接融合和一层 Temporal Transformer 建模连续时间窗口之间的依赖关系。训练阶段仅优化连续 PERCLOS 回归损失，分类指标由预测 PERCLOS 按阈值离散化后计算。在 within-experiment 5-fold 设置下，主模型取得 0.0996 MAE、0.1346 RMSE 和 0.8639 Pearson，优于 MLP、GRU 和 Delta-TCN 等深度时序基线；同时，Random Forest regression 取得 0.0925 MAE、0.1226 RMSE 和 0.8866 Pearson，说明官方特征下浅层树模型仍具有很强竞争力。消融实验表明，EEG 是主要有效模态，EOG 可提供辅助信息；一层 Transformer 已能在 $T=8$ 的短序列中获得稳定结果，更深层数未带来稳定收益。
 \end{abstract}
 
 \noindent\textbf{关键词：}驾驶警觉度；EEG；EOG；PERCLOS；多模态融合；Temporal Transformer
@@ -129,24 +129,29 @@ concat，四层 Transformer & 254,698 \\
 
 \subsection{Classification Results}
 
-表\ref{tab:main}给出 within-experiment 设置下的主要结果。Random Forest 在阈值化分类 accuracy 上略高，但其 MAE、RMSE 和 Pearson 明显弱于本文模型。本文模型的优势不是单纯提高离散分类分数，而是在保持可用分类性能的同时取得更好的连续 PERCLOS 估计。
+表\ref{tab:main}给出 within-experiment 设置下的纯回归对比结果。所有方法均以连续 PERCLOS 为目标，分类指标由预测 PERCLOS 阈值化得到。Random Forest regression 使用 50 棵树、最大深度 12 和 \texttt{sqrt} 特征采样，以避免在高维展平特征上产生过高训练开销。
 
 \begin{table*}[t]
 \centering
-\caption{within-experiment 三分类与连续估计结果，均为 5-fold mean $\pm$ std}
+\caption{within-experiment 纯回归对比结果，均为 5-fold mean $\pm$ std}
 \label{tab:main}
 \resizebox{\textwidth}{!}{%
 \begin{tabular}{l c c c c c}
 \toprule
 模型 & Accuracy(\%) & Macro-F1(\%) & MAE & RMSE & Pearson \\
 \midrule
-Random Forest\cite{Breiman_2001} & \textbf{77.49$\pm$8.77} & \textbf{78.20$\pm$7.57} & 0.1561$\pm$0.0251 & 0.2030$\pm$0.0205 & 0.7963$\pm$0.0931 \\
-Repaired HMS-TENet\cite{Tang_2024} & 66.37$\pm$3.04 & 65.08$\pm$3.47 & 0.2292$\pm$0.0207 & 0.3097$\pm$0.0184 & 0.5706$\pm$0.0535 \\
-本文模型 & 74.80$\pm$6.68 & 75.91$\pm$5.94 & \textbf{0.0996$\pm$0.0149} & \textbf{0.1346$\pm$0.0174} & \textbf{0.8639$\pm$0.0468} \\
+Ridge regression & 76.53$\pm$4.06 & 76.50$\pm$5.11 & 0.1056$\pm$0.0069 & 0.1360$\pm$0.0093 & 0.8575$\pm$0.0393 \\
+Random Forest regression\cite{Breiman_2001} & \textbf{76.98$\pm$9.72} & \textbf{77.66$\pm$8.41} & \textbf{0.0925$\pm$0.0201} & \textbf{0.1226$\pm$0.0214} & \textbf{0.8866$\pm$0.0561} \\
+MLP regression & 69.59$\pm$3.54 & 69.54$\pm$4.65 & 0.1218$\pm$0.0152 & 0.1727$\pm$0.0208 & 0.7933$\pm$0.0507 \\
+GRU regression & 74.04$\pm$1.75 & 74.12$\pm$2.16 & 0.1076$\pm$0.0078 & 0.1563$\pm$0.0113 & 0.8059$\pm$0.0442 \\
+Delta-TCN regression & 74.03$\pm$5.82 & 74.83$\pm$5.03 & 0.1066$\pm$0.0147 & 0.1500$\pm$0.0143 & 0.8207$\pm$0.0581 \\
+本文模型 & 74.80$\pm$6.68 & 75.91$\pm$5.94 & 0.0996$\pm$0.0149 & 0.1346$\pm$0.0174 & 0.8639$\pm$0.0468 \\
 \bottomrule
 \end{tabular}
 }
 \end{table*}
+
+结果显示，本文模型优于 MLP、GRU 和 Delta-TCN 等深度时序基线，并在 Pearson 上略高于 Ridge regression。然而，Random Forest regression 在 within-experiment 设置下取得最低 MAE/RMSE 和最高 Pearson，说明 SEED-VIG 官方特征已经包含较强的手工统计结构，浅层非线性模型可以充分利用这些特征。因而本文不声称 Transformer 框架在所有对比中最优，而强调其作为统一深度实验框架对模态融合、短时序上下文和回归监督的分析价值。
 
 在 group-subject 设置下，本文模型 accuracy 为 52.81\%$\pm$13.03\%，MAE 为 0.1933$\pm$0.0429，RMSE 为 0.2564$\pm$0.0428，Pearson 为 0.5849$\pm$0.1591。相较 within-experiment，跨被试结果明显下降，说明 subject shift 仍是 SEED-VIG 驾驶警觉度估计中的主要挑战。
 
@@ -205,7 +210,7 @@ $T=16$ & 74.49$\pm$7.58 & 75.42$\pm$6.43 & 0.0994$\pm$0.0170 & 0.1388$\pm$0.0213
 
 \section{Conclusion}
 
-本文围绕 SEED-VIG 驾驶警觉度估计任务，研究了 EEG-EOG 融合和短时序 Transformer 的作用。实验表明，连续 PERCLOS 回归比将任务包装为独立分类更符合数据集标签属性；EEG 是主要有效模态，EOG 可作为辅助信息改善连续趋势估计；在 $T=8$ 的短序列设置下，一层 Temporal Transformer 已能取得稳定结果，继续加深模型收益有限。当前主要局限在于跨被试泛化偏低，且尚未完成真实硬件延迟和能耗测试。后续工作应重点研究 subject-invariant 表示学习、阈值敏感性分析和嵌入式部署评估。
+本文围绕 SEED-VIG 驾驶警觉度估计任务，研究了 EEG-EOG 融合和短时序 Transformer 的作用。实验表明，连续 PERCLOS 回归比将任务包装为独立分类更符合数据集标签属性；EEG 是主要有效模态，EOG 可作为辅助信息改善连续趋势估计；在 $T=8$ 的短序列设置下，一层 Temporal Transformer 已能取得稳定结果，继续加深模型收益有限。与此同时，Random Forest regression 在 within-experiment 设置下优于本文深度模型，说明官方预处理特征对浅层非线性模型非常友好。当前主要局限在于跨被试泛化偏低、深度模型未超过最强传统基线，且尚未完成真实硬件延迟和能耗测试。后续工作应重点研究 subject-invariant 表示学习、阈值敏感性分析和嵌入式部署评估。
 
 \printbibliography[title={References}]
 

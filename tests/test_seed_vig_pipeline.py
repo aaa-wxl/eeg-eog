@@ -1276,6 +1276,80 @@ class FoldSummaryScriptTests(unittest.TestCase):
         self.assertIn("test_macro_f1", metrics)
         self.assertIn("test_pearson", metrics)
 
+    def test_mlp_baseline_regression_target_thresholds_perclos(self):
+        from experiments.train_baselines import run_baseline
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            metrics = run_baseline(
+                model_name="mlp",
+                data_mode="synthetic",
+                epochs=1,
+                subjects=2,
+                windows_per_subject=7,
+                sequence_length=4,
+                batch_size=2,
+                embedding_dim=16,
+                max_batches=1,
+                eval_max_batches=1,
+                run_dir=Path(temp_dir) / "baseline_mlp_regression",
+                seed=52,
+                target="regression",
+            )
+
+        self.assertEqual(metrics["baseline_model"], "mlp")
+        self.assertEqual(metrics["baseline_target"], "regression")
+        self.assertIn("test_accuracy", metrics)
+        self.assertIn("test_pearson", metrics)
+
+    def test_random_forest_baseline_regression_target_runs_on_synthetic_data(self):
+        from experiments.train_baselines import run_baseline
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            metrics = run_baseline(
+                model_name="random_forest",
+                data_mode="synthetic",
+                subjects=2,
+                windows_per_subject=7,
+                sequence_length=4,
+                batch_size=2,
+                max_batches=1,
+                eval_max_batches=1,
+                random_forest_estimators=2,
+                random_forest_max_depth=2,
+                random_forest_max_features="sqrt",
+                run_dir=Path(temp_dir) / "baseline_rf_regression",
+                seed=54,
+                target="regression",
+            )
+
+        self.assertEqual(metrics["baseline_model"], "random_forest")
+        self.assertEqual(metrics["baseline_target"], "regression")
+        self.assertEqual(metrics["random_forest_max_depth"], 2)
+        self.assertEqual(metrics["random_forest_max_features"], "sqrt")
+        self.assertIn("test_mae", metrics)
+
+    def test_ridge_baseline_regression_target_runs_on_synthetic_data(self):
+        from experiments.train_baselines import run_baseline
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            metrics = run_baseline(
+                model_name="ridge",
+                data_mode="synthetic",
+                subjects=2,
+                windows_per_subject=7,
+                sequence_length=4,
+                batch_size=2,
+                max_batches=1,
+                eval_max_batches=1,
+                run_dir=Path(temp_dir) / "baseline_ridge_regression",
+                seed=55,
+                target="regression",
+            )
+
+        self.assertEqual(metrics["baseline_model"], "ridge")
+        self.assertEqual(metrics["baseline_target"], "regression")
+        self.assertIn("test_rmse", metrics)
+
     def test_gru_baseline_runs_one_epoch_on_synthetic_data(self):
         from experiments.train_baselines import run_baseline
 

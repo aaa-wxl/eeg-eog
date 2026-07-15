@@ -21,6 +21,7 @@ from model.data_processing import (
     SeedVIGFeatureSequenceDataset,
     SyntheticSeedVIGSequenceDataset,
     label_mode_num_classes,
+    perclos_to_class,
 )
 from experiments.train_placeholder import (
     _classification_metrics,
@@ -29,7 +30,8 @@ from experiments.train_placeholder import (
 )
 
 
-SUPPORTED_BASELINES = ("svm", "random_forest", "mlp", "gru", "delta_tcn")
+SUPPORTED_BASELINES = ("svm", "random_forest", "ridge", "mlp", "gru", "delta_tcn")
+SUPPORTED_TARGETS = ("classification", "regression")
 
 
 def flatten_baseline_batch(batch, enabled_modalities=("eeg", "eog")):
@@ -189,10 +191,11 @@ def _write_metrics(run_dir, row):
         handle.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-def _deep_loss(outputs, class_targets, perclos_targets):
+def _deep_loss(outputs, class_targets, perclos_targets, target="classification"):
     classification = F.cross_entropy(outputs["class_logits"], class_targets)
     regression = F.smooth_l1_loss(outputs["perclos"].squeeze(-1), perclos_targets)
-    return classification + 0.5 * regression, {
+    loss = regression if target == "regression" else classification + 0.5 * regression
+    return loss, {
         "classification": classification.detach(),
         "regression": regression.detach(),
     }
@@ -206,6 +209,8 @@ def _evaluate_deep_model(
     enabled_modalities,
     max_batches=None,
     num_classes=3,
+    target="classification",
+    label_mode="three_class",
 ):
     model.eval()
     totals = {"loss": 0.0, "classification": 0.0, "regression": 0.0}
@@ -226,12 +231,19 @@ def _evaluate_deep_model(
             class_targets = class_targets.to(device)
             perclos_targets = perclos_targets.to(device)
             outputs = model(features)
-            loss, components = _deep_loss(outputs, class_targets, perclos_targets)
+            loss, components = _deep_loss(outputs, class_targets, perclos_targets, target=target)
 
             totals["loss"] += float(loss.detach().cpu())
             totals["classification"] += float(components["classification"].cpu())
             totals["regression"] += float(components["regression"].cpu())
-            class_predictions.append(outputs["class_logits"].argmax(dim=1).detach().cpu())
+            if target == "regression":
+                class_prediction = perclos_to_class(
+                    outputs["perclos"].squeeze(-1).detach().cpu(),
+                    label_mode=label_mode,
+                )
+            else:
+                class_prediction = outputs["class_logits"].argmax(dim=1).detach().cpu()
+            class_predictions.append(class_prediction)
             class_targets_list.append(class_targets.detach().cpu())
             perclos_predictions.append(outputs["perclos"].squeeze(-1).detach().cpu())
             perclos_targets_list.append(perclos_targets.detach().cpu())
@@ -293,6 +305,7 @@ def _run_deep_baseline(
     run_dir,
     label_mode,
     num_classes,
+    target,
 ):
     torch.manual_seed(seed)
     flat_dim, sequence_dim = _infer_feature_dims(train_dataset, enabled_modalities)
@@ -325,7 +338,7 @@ def _run_deep_baseline(
             class_targets = class_targets.to(device)
             perclos_targets = perclos_targets.to(device)
             outputs = model(features)
-            loss, components = _deep_loss(outputs, class_targets, perclos_targets)
+            loss, components = _deep_loss(outputs, class_targets, perclos_targets, target=target)
 
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -355,6 +368,8 @@ def _run_deep_baseline(
         enabled_modalities=enabled_modalities,
         max_batches=eval_max_batches,
         num_classes=num_classes,
+        target=target,
+        label_mode=label_mode,
     )
     metrics = {
         **last_train,
@@ -363,6 +378,7 @@ def _run_deep_baseline(
         "steps": total_steps,
         "best_epoch": epochs,
         "baseline_model": model_name,
+        "baseline_target": target,
         "modalities": ",".join(enabled_modalities),
         "label_mode": label_mode,
         "num_classes": num_classes,
@@ -396,15 +412,28 @@ def _collect_flat_dataset(dataset, enabled_modalities, batch_size, max_batches=N
 def _require_sklearn():
     try:
         from sklearn.ensemble import RandomForestClassifier
+        from sklearn.ensemble import RandomForestRegressor
+        from sklearn.linear_model import Ridge
+        from sklearn.linear_model import RidgeClassifier
         from sklearn.pipeline import make_pipeline
         from sklearn.preprocessing import StandardScaler
         from sklearn.svm import LinearSVC
+        from sklearn.svm import LinearSVR
     except ImportError as exc:
         raise ImportError(
             "SVM and Random Forest baselines require scikit-learn. "
             "Install it with `conda run -n torch python -m pip install scikit-learn`."
         ) from exc
-    return RandomForestClassifier, LinearSVC, StandardScaler, make_pipeline
+    return (
+        RandomForestClassifier,
+        RandomForestRegressor,
+        Ridge,
+        RidgeClassifier,
+        LinearSVC,
+        LinearSVR,
+        StandardScaler,
+        make_pipeline,
+    )
 
 
 def _run_sklearn_baseline(
@@ -418,12 +447,24 @@ def _run_sklearn_baseline(
     eval_max_batches,
     run_dir,
     random_forest_estimators,
+    random_forest_max_depth,
+    random_forest_max_features,
     svm_c,
     label_mode,
     num_classes,
+    target,
 ):
-    RandomForestClassifier, LinearSVC, StandardScaler, make_pipeline = _require_sklearn()
-    train_x, train_y, _ = _collect_flat_dataset(
+    (
+        RandomForestClassifier,
+        RandomForestRegressor,
+        Ridge,
+        RidgeClassifier,
+        LinearSVC,
+        LinearSVR,
+        StandardScaler,
+        make_pipeline,
+    ) = _require_sklearn()
+    train_x, train_y, train_perclos = _collect_flat_dataset(
         train_dataset,
         enabled_modalities,
         batch_size=batch_size,
@@ -437,26 +478,45 @@ def _run_sklearn_baseline(
     )
 
     if model_name == "svm":
-        model = make_pipeline(
-            StandardScaler(),
-            LinearSVC(C=svm_c, class_weight="balanced", random_state=seed, max_iter=5000),
+        estimator = (
+            LinearSVR(C=svm_c, random_state=seed, max_iter=5000)
+            if target == "regression"
+            else LinearSVC(C=svm_c, class_weight="balanced", random_state=seed, max_iter=5000)
         )
+        model = make_pipeline(StandardScaler(), estimator)
     elif model_name == "random_forest":
-        model = RandomForestClassifier(
-            n_estimators=random_forest_estimators,
-            class_weight="balanced",
-            random_state=seed,
-            n_jobs=-1,
-        )
+        if target == "regression":
+            model = RandomForestRegressor(
+                n_estimators=random_forest_estimators,
+                max_depth=random_forest_max_depth,
+                max_features=random_forest_max_features,
+                random_state=seed,
+                n_jobs=-1,
+            )
+        else:
+            model = RandomForestClassifier(
+                n_estimators=random_forest_estimators,
+                class_weight="balanced",
+                random_state=seed,
+                n_jobs=-1,
+            )
+    elif model_name == "ridge":
+        estimator = Ridge() if target == "regression" else RidgeClassifier(class_weight="balanced")
+        model = make_pipeline(StandardScaler(), estimator)
     else:
         raise ValueError(f"unsupported sklearn baseline: {model_name}")
 
-    model.fit(train_x, train_y)
-    predictions = torch.as_tensor(model.predict(test_x), dtype=torch.long)
+    if target == "regression":
+        model.fit(train_x, train_perclos.numpy())
+        perclos_predictions = torch.as_tensor(model.predict(test_x), dtype=torch.float32).clamp(0.0, 1.0)
+        predictions = perclos_to_class(perclos_predictions, label_mode=label_mode)
+    else:
+        model.fit(train_x, train_y)
+        predictions = torch.as_tensor(model.predict(test_x), dtype=torch.long)
+        perclos_predictions = predictions.float() / float(num_classes - 1)
     targets = torch.as_tensor(test_y, dtype=torch.long)
     classification = _classification_metrics(predictions, targets, num_classes=num_classes)
-    class_as_perclos = predictions.float() / float(num_classes - 1)
-    regression = _regression_metrics(class_as_perclos, test_perclos.float())
+    regression = _regression_metrics(perclos_predictions.float(), test_perclos.float())
 
     metrics = {
         "test_accuracy": classification["accuracy"],
@@ -477,6 +537,9 @@ def _run_sklearn_baseline(
         "steps": math.ceil(len(train_y) / batch_size),
         "best_epoch": 1,
         "baseline_model": model_name,
+        "baseline_target": target,
+        "random_forest_max_depth": random_forest_max_depth if model_name == "random_forest" else "",
+        "random_forest_max_features": random_forest_max_features if model_name == "random_forest" else "",
         "modalities": ",".join(enabled_modalities),
         "label_mode": label_mode,
         "num_classes": num_classes,
@@ -509,12 +572,17 @@ def run_baseline(
     enabled_modalities=("eeg", "eog"),
     run_dir=None,
     random_forest_estimators=200,
+    random_forest_max_depth=12,
+    random_forest_max_features="sqrt",
     svm_c=1.0,
     label_mode="three_class",
+    target="classification",
 ):
     model_name = model_name.lower()
     if model_name not in SUPPORTED_BASELINES:
         raise ValueError(f"model_name must be one of: {SUPPORTED_BASELINES}")
+    if target not in SUPPORTED_TARGETS:
+        raise ValueError(f"target must be one of: {SUPPORTED_TARGETS}")
     enabled_modalities = parse_modalities(enabled_modalities)
     num_classes = label_mode_num_classes(label_mode)
     device = torch.device(device)
@@ -567,6 +635,7 @@ def run_baseline(
             run_dir=run_dir,
             label_mode=label_mode,
             num_classes=num_classes,
+            target=target,
         )
     return _run_sklearn_baseline(
         model_name=model_name,
@@ -579,9 +648,12 @@ def run_baseline(
         eval_max_batches=eval_max_batches,
         run_dir=run_dir,
         random_forest_estimators=random_forest_estimators,
+        random_forest_max_depth=random_forest_max_depth,
+        random_forest_max_features=random_forest_max_features,
         svm_c=svm_c,
         label_mode=label_mode,
         num_classes=num_classes,
+        target=target,
     )
 
 
@@ -612,8 +684,11 @@ def main():
     parser.add_argument("--validation-fold", type=int, default=None)
     parser.add_argument("--modalities", default="eeg,eog")
     parser.add_argument("--label-mode", choices=LABEL_MODE_CHOICES, default="three_class")
+    parser.add_argument("--target", choices=SUPPORTED_TARGETS, default="classification")
     parser.add_argument("--run-dir", default=None)
     parser.add_argument("--random-forest-estimators", type=int, default=200)
+    parser.add_argument("--random-forest-max-depth", type=int, default=12)
+    parser.add_argument("--random-forest-max-features", default="sqrt")
     parser.add_argument("--svm-c", type=float, default=1.0)
     args = parser.parse_args()
 
@@ -640,8 +715,11 @@ def main():
         enabled_modalities=parse_modalities(args.modalities),
         run_dir=args.run_dir,
         random_forest_estimators=args.random_forest_estimators,
+        random_forest_max_depth=args.random_forest_max_depth,
+        random_forest_max_features=args.random_forest_max_features,
         svm_c=args.svm_c,
         label_mode=args.label_mode,
+        target=args.target,
     )
     for name, value in metrics.items():
         if isinstance(value, bool):
