@@ -39,7 +39,7 @@ SEED-VIG 数据集提供 EEG、前额 EOG 和 PERCLOS 标签，为研究多模�
 \begin{enumerate}
   \item 构建 EEG-EOG 短时序 Transformer 框架，使用 SEED-VIG 官方预处理特征而非原始 EEG 波形作为输入。
   \item 系统比较 EEG-only、EOG-only、EEG+EOG，以及加权求和与拼接融合，分析 EOG 是否只是重建 PERCLOS。
-  \item 以连续 PERCLOS 回归为唯一训练目标，比较无时序编码、一层、两层和四层 Temporal Transformer 在短序列输入下的效果。
+  \item 以连续 PERCLOS 回归为唯一训练目标，比较 $T=1/4/8/16$、无时序编码和多层 Temporal Transformer 在短序列输入下的效果。
 \end{enumerate}
 
 本文不将模型包装为全新大型网络，而将重点放在可复现实证分析上：在 SEED-VIG 场景下，EEG-EOG 融合和短时序建模是否有助于连续驾驶警觉度估计。
@@ -178,6 +178,26 @@ EOG-only + 1-layer Transformer & -- & 56.18$\pm$9.66 & 50.74$\pm$11.05 & 0.1723$
 结果显示，EEG-only 已经较强，EOG-only 明显较弱，说明模型并不是单纯依赖 EOG 重建 PERCLOS。EEG+EOG 融合相对 EEG-only 在 RMSE 和 Pearson 上更好，说明 EOG 更适合作为辅助模态。weighted-sum 的 MAE 略低，但 concat 在 Pearson 上更好，且更保留模态独立表示，因此本文采用 concat 作为主模型。
 
 时序层数方面，无时序编码器的 Pearson 为 0.8510，低于一层 Transformer 的 0.8639。2 层和 4 层模型在 accuracy 或 RMSE 上有小幅波动，但 Pearson 未超过一层模型，且参数量明显增加。考虑到 $T=8$ 时一层 self-attention 已覆盖全部时间窗口，本文选择一层 Temporal Transformer 作为更稳的主模型。
+
+表\ref{tab:window}进一步比较不同窗口长度。$T=8$ 在 Pearson 和 RMSE 上最稳，$T=1$ 和 $T=4$ 也能取得可用结果，说明短时序上下文的收益存在但并不巨大；$T=16$ 未继续提升，可能引入跨状态冗余。
+
+\begin{table*}[t]
+\centering
+\caption{不同输入窗口长度的纯回归结果}
+\label{tab:window}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{l c c c c c}
+\toprule
+窗口长度 & Accuracy(\%) & Macro-F1(\%) & MAE & RMSE & Pearson \\
+\midrule
+$T=1$ & 73.44$\pm$5.37 & 74.91$\pm$4.01 & 0.1027$\pm$0.0122 & 0.1394$\pm$0.0153 & 0.8539$\pm$0.0482 \\
+$T=4$ & \textbf{75.44$\pm$5.98} & \textbf{76.12$\pm$5.41} & \textbf{0.0983$\pm$0.0152} & 0.1358$\pm$0.0211 & 0.8559$\pm$0.0565 \\
+$T=8$ & 74.80$\pm$6.68 & 75.91$\pm$5.94 & 0.0996$\pm$0.0149 & \textbf{0.1346$\pm$0.0174} & \textbf{0.8639$\pm$0.0468} \\
+$T=16$ & 74.49$\pm$7.58 & 75.42$\pm$6.43 & 0.0994$\pm$0.0170 & 0.1388$\pm$0.0213 & 0.8446$\pm$0.0581 \\
+\bottomrule
+\end{tabular}
+}
+\end{table*}
 
 \subsection{Runtime and Energy Results}
 

@@ -52,6 +52,17 @@ Decision:
 - Do not claim deeper Transformers improve the model. The 2-layer and 4-layer variants are similar but heavier.
 - Use EEG-only/EOG-only to defend against the “EOG reconstructs PERCLOS” critique.
 
+## Window-Length Ablation
+
+| Variant | Folds | Acc | Macro-F1 | MAE | RMSE | Pearson |
+|---|---:|---:|---:|---:|---:|---:|
+| regression_t1 | 5 | 0.7344 +/- 0.0537 | 0.7491 +/- 0.0401 | 0.1027 +/- 0.0122 | 0.1394 +/- 0.0153 | 0.8539 +/- 0.0482 |
+| regression_t4 | 5 | **0.7544 +/- 0.0598** | **0.7612 +/- 0.0541** | **0.0983 +/- 0.0152** | 0.1358 +/- 0.0211 | 0.8559 +/- 0.0565 |
+| concat_regression_clean_t8 | 5 | 0.7480 +/- 0.0668 | 0.7591 +/- 0.0594 | 0.0996 +/- 0.0149 | **0.1346 +/- 0.0174** | **0.8639 +/- 0.0468** |
+| regression_t16 | 5 | 0.7449 +/- 0.0758 | 0.7542 +/- 0.0643 | 0.0994 +/- 0.0170 | 0.1388 +/- 0.0213 | 0.8446 +/- 0.0581 |
+
+Decision: report T=8 as the main window because it has the best Pearson and RMSE. Do not overclaim temporal context; T=1/T4 are close, and T=16 does not improve the result.
+
 ## Cross-Subject Result
 
 | Variant | Folds | Acc | Macro-F1 | MAE | RMSE | Pearson |
@@ -65,6 +76,6 @@ Decision: report this as a limitation. Cross-subject generalization is still wea
 1. Protocol: SEED-VIG, official EEG/EOG features, continuous PERCLOS as the primary label, threshold-derived classification as secondary evaluation.
 2. Main comparison: Random Forest, repaired HMS-TENet, and the final concat regression model.
 3. Modality ablation: EEG-only, EOG-only, EEG+EOG.
-4. Fusion and temporal ablation: weighted-sum vs concat, no temporal vs 1/2/4 Transformer layers.
+4. Fusion and temporal ablation: weighted-sum vs concat, T=1/4/8/16, and no temporal vs 1/2/4 Transformer layers.
 5. Cross-subject analysis: report the drop plainly as the main limitation.
 6. Limitations: EOG-PERCLOS correlation, threshold choice, short sequence length, and subject shift.
