@@ -2,8 +2,9 @@ import torch
 import torch.nn as nn
 
 
-EEG_ENCODER_CHOICES = ("mlp", "channel_frequency", "graph")
+EEG_ENCODER_CHOICES = ("mlp", "cnn", "channel_frequency", "graph")
 TEMPORAL_MODEL_CHOICES = ("transformer", "delta_gate")
+FUSION_MODE_CHOICES = ("weighted_sum", "concat")
 
 
 class EEGFeatureEncoder(nn.Module):
@@ -29,6 +30,38 @@ class EEGFeatureEncoder(nn.Module):
                 f"{(self.channels, self.freq_bins)}, got {tuple(eeg.shape[-2:])}"
             )
         return self.encoder(eeg)
+
+
+class ConvolutionalEEGEncoder(nn.Module):
+    """Small CNN encoder for testing local channel-frequency feature mixing."""
+
+    def __init__(self, channels=21, freq_bins=25, embedding_dim=128, dropout=0.1):
+        super().__init__()
+        self.channels = channels
+        self.freq_bins = freq_bins
+        self.embedding_dim = embedding_dim
+        self.encoder = nn.Sequential(
+            nn.Conv2d(1, 16, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Dropout(dropout),
+            nn.Linear(16, embedding_dim),
+        )
+
+    def forward(self, eeg):
+        if eeg.ndim != 4:
+            raise ValueError("eeg must have shape [batch, time, channels, freq_bins]")
+        if eeg.shape[-2:] != (self.channels, self.freq_bins):
+            raise ValueError(
+                "eeg shape mismatch: expected last dims "
+                f"{(self.channels, self.freq_bins)}, got {tuple(eeg.shape[-2:])}"
+            )
+
+        batch_size, sequence_length, channels, freq_bins = eeg.shape
+        windows = eeg.reshape(batch_size * sequence_length, 1, channels, freq_bins)
+        embeddings = self.encoder(windows)
+        return embeddings.reshape(batch_size, sequence_length, self.embedding_dim)
 
 
 class ChannelFrequencyEEGEncoder(nn.Module):
@@ -278,6 +311,7 @@ class ExtensibleHMSTENet(nn.Module):
         dropout=0.1,
         eeg_encoder="mlp",
         temporal_model="transformer",
+        fusion_mode="weighted_sum",
         num_classes=3,
     ):
         super().__init__()
@@ -289,6 +323,8 @@ class ExtensibleHMSTENet(nn.Module):
             raise ValueError(f"eeg_encoder must be one of: {EEG_ENCODER_CHOICES}")
         if temporal_model not in TEMPORAL_MODEL_CHOICES:
             raise ValueError(f"temporal_model must be one of: {TEMPORAL_MODEL_CHOICES}")
+        if fusion_mode not in FUSION_MODE_CHOICES:
+            raise ValueError(f"fusion_mode must be one of: {FUSION_MODE_CHOICES}")
         if num_classes < 2:
             raise ValueError("num_classes must be at least 2")
 
@@ -297,8 +333,16 @@ class ExtensibleHMSTENet(nn.Module):
         self.temporal_layers = temporal_layers
         self.eeg_encoder_name = eeg_encoder
         self.temporal_model_name = temporal_model
+        self.fusion_mode_name = fusion_mode
         self.num_classes = int(num_classes)
-        if eeg_encoder == "channel_frequency":
+        if eeg_encoder == "cnn":
+            eeg_module = ConvolutionalEEGEncoder(
+                eeg_channels,
+                eeg_freq_bins,
+                embedding_dim,
+                dropout=dropout,
+            )
+        elif eeg_encoder == "channel_frequency":
             eeg_module = ChannelFrequencyEEGEncoder(
                 eeg_channels,
                 eeg_freq_bins,
@@ -328,6 +372,8 @@ class ExtensibleHMSTENet(nn.Module):
                 "eog": nn.Linear(embedding_dim, 1),
             }
         )
+        if fusion_mode == "concat":
+            self.concat_fusion = nn.Linear(embedding_dim * len(self.encoders), embedding_dim)
         self.position_embedding = nn.Parameter(torch.zeros(1, sequence_length, embedding_dim))
 
         if temporal_layers > 0 and temporal_model == "transformer":
@@ -380,6 +426,11 @@ class ExtensibleHMSTENet(nn.Module):
         }
 
     def _fuse_embeddings(self, embeddings, modality_mask):
+        if self.fusion_mode_name == "concat":
+            return self._concat_embeddings(embeddings, modality_mask)
+        return self._weighted_sum_embeddings(embeddings, modality_mask)
+
+    def _weighted_sum_embeddings(self, embeddings, modality_mask):
         names = list(embeddings.keys())
         score_list = []
         for name in names:
@@ -398,6 +449,19 @@ class ExtensibleHMSTENet(nn.Module):
             fusion_weights[name] = weight
             fused = fused + embeddings[name] * weight.unsqueeze(-1)
         return fused, fusion_weights
+
+    def _concat_embeddings(self, embeddings, modality_mask):
+        reference = next(iter(embeddings.values()))
+        slots = []
+        fusion_weights = {}
+        for name in self.encoders:
+            if name not in embeddings:
+                slots.append(torch.zeros_like(reference))
+                continue
+            mask = self._mask_for(name, embeddings[name][..., 0], modality_mask)
+            fusion_weights[name] = mask
+            slots.append(embeddings[name] * mask.unsqueeze(-1))
+        return self.concat_fusion(torch.cat(slots, dim=-1)), fusion_weights
 
     @staticmethod
     def _mask_for(name, reference, modality_mask):

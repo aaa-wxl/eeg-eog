@@ -20,12 +20,14 @@ from model.data_processing import (
 )
 from model.flexible_network import (
     ChannelFrequencyEEGEncoder,
+    ConvolutionalEEGEncoder,
     ExtensibleHMSTENet,
+    FUSION_MODE_CHOICES,
     GraphEEGEncoder,
     TemporalDeltaGateEncoder,
 )
 from model.training_utils import apply_auxiliary_modality_dropout, multitask_loss, resolve_loss_weights
-from experiments.train_placeholder import _classification_metrics, run_placeholder_training, run_training
+from experiments.train_placeholder import _classification_metrics, _evaluate, run_placeholder_training, run_training
 from experiments.train_placeholder import parse_modalities
 
 
@@ -335,6 +337,21 @@ class ExtensibleHMSTENetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             encoder(torch.randn(2, 21, 25))
 
+    def test_cnn_eeg_encoder_returns_temporal_embeddings(self):
+        encoder = ConvolutionalEEGEncoder(
+            channels=21,
+            freq_bins=25,
+            embedding_dim=32,
+            dropout=0.0,
+        )
+        eeg = torch.randn(2, 4, 21, 25)
+
+        embeddings = encoder(eeg)
+
+        self.assertEqual(tuple(embeddings.shape), (2, 4, 32))
+        with self.assertRaises(ValueError):
+            encoder(torch.randn(2, 21, 25))
+
     def test_temporal_delta_gate_encoder_returns_sequence_embeddings(self):
         encoder = TemporalDeltaGateEncoder(
             embedding_dim=32,
@@ -451,6 +468,75 @@ class ExtensibleHMSTENetTests(unittest.TestCase):
         self.assertEqual(tuple(outputs["class_logits"].shape), (1, 3))
         self.assertEqual(model.eeg_encoder_name, "graph")
         self.assertEqual(model.temporal_model_name, "delta_gate")
+
+    def test_model_forward_supports_cnn_eeg_encoder(self):
+        dataset = SyntheticSeedVIGSequenceDataset(
+            subjects=1,
+            windows_per_subject=5,
+            sequence_length=4,
+            seed=17,
+        )
+        sample = dataset[0]
+        model = ExtensibleHMSTENet(
+            eeg_channels=21,
+            eeg_freq_bins=25,
+            eog_features=36,
+            sequence_length=4,
+            embedding_dim=32,
+            temporal_layers=1,
+            attention_heads=4,
+            eeg_encoder="cnn",
+        )
+
+        outputs = model(
+            {
+                "eeg": sample["modalities"]["eeg"].unsqueeze(0),
+                "eog": sample["modalities"]["eog"].unsqueeze(0),
+            },
+            modality_mask={
+                "eeg": sample["modality_mask"]["eeg"].unsqueeze(0),
+                "eog": sample["modality_mask"]["eog"].unsqueeze(0),
+            },
+        )
+
+        self.assertEqual(tuple(outputs["class_logits"].shape), (1, 3))
+        self.assertEqual(model.eeg_encoder_name, "cnn")
+
+    def test_model_forward_supports_concat_fusion(self):
+        dataset = SyntheticSeedVIGSequenceDataset(
+            subjects=1,
+            windows_per_subject=5,
+            sequence_length=4,
+            seed=18,
+        )
+        sample = dataset[0]
+        model = ExtensibleHMSTENet(
+            eeg_channels=21,
+            eeg_freq_bins=25,
+            eog_features=36,
+            sequence_length=4,
+            embedding_dim=32,
+            temporal_layers=1,
+            attention_heads=4,
+            fusion_mode="concat",
+        )
+
+        outputs = model(
+            {
+                "eeg": sample["modalities"]["eeg"].unsqueeze(0),
+                "eog": sample["modalities"]["eog"].unsqueeze(0),
+            },
+            modality_mask={
+                "eeg": sample["modality_mask"]["eeg"].unsqueeze(0),
+                "eog": sample["modality_mask"]["eog"].unsqueeze(0),
+            },
+        )
+
+        self.assertIn("concat", FUSION_MODE_CHOICES)
+        self.assertEqual(model.fusion_mode_name, "concat")
+        self.assertEqual(tuple(outputs["class_logits"].shape), (1, 3))
+        self.assertEqual(tuple(outputs["fusion_weights"]["eeg"].shape), (1, 4))
+        self.assertEqual(tuple(outputs["fusion_weights"]["eog"].shape), (1, 4))
 
     def test_model_forward_supports_eog_only_ablation(self):
         dataset = SyntheticSeedVIGSequenceDataset(
@@ -574,6 +660,7 @@ class TrainingUtilityTests(unittest.TestCase):
         self.assertEqual(resolve_loss_weights("classification_ordinal"), (1.0, 0.5, 0.0))
         self.assertEqual(resolve_loss_weights("classification_regression"), (1.0, 0.0, 0.5))
         self.assertEqual(resolve_loss_weights("ordinal_regression"), (0.0, 0.5, 0.5))
+        self.assertEqual(resolve_loss_weights("regression"), (0.0, 0.0, 1.0))
         self.assertEqual(resolve_loss_weights("full"), (1.0, 0.5, 0.5))
         self.assertAlmostEqual(
             float(classification_loss.detach()),
@@ -828,6 +915,69 @@ class PlaceholderTrainingScriptTests(unittest.TestCase):
         self.assertEqual(metrics["loss_weights"], "0.0,0.5,0.5")
         self.assertEqual(metrics["pearson_loss_weight"], 0.1)
 
+    def test_training_runs_regression_only_loss_and_thresholds_predictions(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            metrics = run_training(
+                data_mode="seed_vig",
+                data_root=DATA_ROOT,
+                epochs=1,
+                sequence_length=4,
+                batch_size=2,
+                embedding_dim=16,
+                attention_heads=4,
+                max_batches=1,
+                eval_max_batches=1,
+                split="train",
+                eval_split="test",
+                fold=0,
+                loss_mode="regression",
+                run_dir=Path(temp_dir) / "seed_vig_regression",
+                seed=465,
+            )
+
+        self.assertIn("test_accuracy", metrics)
+        self.assertEqual(metrics["loss_mode"], "regression")
+        self.assertEqual(metrics["loss_weights"], "0.0,0.0,1.0")
+
+    def test_regression_mode_classification_metrics_use_thresholded_perclos(self):
+        class FixedRegressionModel(torch.nn.Module):
+            def forward(self, modalities, modality_mask=None):
+                return {
+                    "class_logits": torch.tensor([[0.0, 0.0, 9.0], [9.0, 0.0, 0.0]]),
+                    "ordinal_logits": torch.zeros(2, 2),
+                    "perclos": torch.tensor([[0.2], [0.5]]),
+                    "fusion_weights": {},
+                }
+
+        batch = {
+            "modalities": {
+                "eeg": torch.zeros(2, 4, 21, 25),
+                "eog": torch.zeros(2, 4, 36),
+            },
+            "modality_mask": {
+                "eeg": torch.ones(2),
+                "eog": torch.ones(2),
+            },
+            "targets": {
+                "class": torch.tensor([0, 1]),
+                "ordinal": torch.tensor([[0.0, 0.0], [1.0, 0.0]]),
+                "perclos": torch.tensor([0.2, 0.5]),
+            },
+        }
+
+        metrics = _evaluate(
+            FixedRegressionModel(),
+            [batch],
+            torch.device("cpu"),
+            enabled_modalities=("eeg", "eog"),
+            loss_mode="regression",
+            metric_prefix="test",
+            num_classes=3,
+            label_mode="three_class",
+        )
+
+        self.assertEqual(metrics["test_accuracy"], 1.0)
+
     def test_training_records_temporal_transformer_disabled_ablation(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             metrics = run_training(
@@ -851,6 +1001,29 @@ class PlaceholderTrainingScriptTests(unittest.TestCase):
         self.assertIn("test_accuracy", metrics)
         self.assertEqual(metrics["temporal_layers"], 0)
         self.assertFalse(metrics["temporal_transformer_enabled"])
+
+    def test_training_records_concat_fusion_ablation(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            metrics = run_training(
+                data_mode="seed_vig",
+                data_root=DATA_ROOT,
+                epochs=1,
+                sequence_length=4,
+                batch_size=2,
+                embedding_dim=16,
+                attention_heads=4,
+                fusion_mode="concat",
+                max_batches=1,
+                eval_max_batches=1,
+                split="train",
+                eval_split="test",
+                fold=0,
+                run_dir=Path(temp_dir) / "seed_vig_concat_fusion",
+                seed=48,
+            )
+
+        self.assertIn("test_accuracy", metrics)
+        self.assertEqual(metrics["fusion_mode"], "concat")
 
     def test_training_records_channel_frequency_eeg_encoder_ablation(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -901,11 +1074,11 @@ class PlaceholderTrainingScriptTests(unittest.TestCase):
         self.assertEqual(metrics["temporal_model"], "delta_gate")
         self.assertFalse(metrics["temporal_transformer_enabled"])
 
-    def test_evaluate_checkpoint_restores_graph_delta_gate_model(self):
+    def test_evaluate_checkpoint_restores_graph_delta_gate_concat_model(self):
         from experiments.evaluate_checkpoint import evaluate_checkpoint
 
         with tempfile.TemporaryDirectory() as temp_dir:
-            run_dir = Path(temp_dir) / "seed_vig_graph_delta_eval"
+            run_dir = Path(temp_dir) / "seed_vig_graph_delta_concat_eval"
             run_training(
                 data_mode="seed_vig",
                 data_root=DATA_ROOT,
@@ -921,6 +1094,7 @@ class PlaceholderTrainingScriptTests(unittest.TestCase):
                 fold=0,
                 eeg_encoder="graph",
                 temporal_model="delta_gate",
+                fusion_mode="concat",
                 run_dir=run_dir,
                 seed=59,
             )
@@ -936,6 +1110,7 @@ class PlaceholderTrainingScriptTests(unittest.TestCase):
         self.assertIn("test_accuracy", metrics)
         self.assertEqual(metrics["eeg_encoder"], "graph")
         self.assertEqual(metrics["temporal_model"], "delta_gate")
+        self.assertEqual(metrics["fusion_mode"], "concat")
 
     def test_seed_vig_training_runs_one_epoch_on_real_data_subset(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1200,6 +1375,8 @@ class FoldSummaryScriptTests(unittest.TestCase):
             "eeg_only",
             "eog_only",
             "no_modality_dropout",
+            "concat_fusion",
+            "concat_regression",
             "no_ordinal_head",
             "no_classification_head",
             "random_forest",
@@ -1209,6 +1386,8 @@ class FoldSummaryScriptTests(unittest.TestCase):
         self.assertEqual(expected, set(specs))
         self.assertEqual(specs["no_temporal_transformer"]["args"]["temporal_layers"], 0)
         self.assertEqual(specs["delta_gate"]["args"]["temporal_model"], "delta_gate")
+        self.assertEqual(specs["concat_fusion"]["args"]["fusion_mode"], "concat")
+        self.assertEqual(specs["concat_regression"]["args"]["loss_mode"], "regression")
         self.assertEqual(specs["no_ordinal_head"]["args"]["loss_mode"], "classification_regression")
         self.assertEqual(specs["no_classification_head"]["args"]["loss_mode"], "ordinal_regression")
         self.assertEqual(specs["delta_tcn"]["runner"], "baseline")
@@ -1226,6 +1405,7 @@ class FoldSummaryScriptTests(unittest.TestCase):
             batch_size=16,
             embedding_dim=64,
             attention_heads=4,
+            fusion_mode="weighted_sum",
             eog_dropout=0.2,
             pearson_loss_weight=0.1,
             learning_rate=1e-3,

@@ -6,11 +6,13 @@
 - 输入窗口长度：`T=8`
 - 数据划分：within-experiment 5-fold session split
 - 模型：当前可扩展 HMS-TENet / CFT-ORT scaffold
-- 任务：三分类疲劳识别 + 序数分类 + PERCLOS 回归
+- 任务定位：连续 PERCLOS/警觉度估计为主；分类指标仅作为预测 PERCLOS 阈值化后的评估结果
 - 模型选择：根据 `test_loss` 保存最佳 checkpoint
 - 指标统计：fold 0-4 的 mean +/- std
 
 > 重要说明：本文件中已经记录的历史结果是在旧流程下得到的，训练时使用 `--eval-split test`，早停和最佳 checkpoint 选择也依赖 `test_loss`。这些结果适合作为探索记录，但严格论文实验需要避免 test leakage。从 `fair-eval-binary-validation` 分支开始，训练流程已改为 `train -> val -> test`：`val_loss` 用于 early stopping 和最佳模型选择，`test` 只在最后评估一次。后续正式表格应重新跑 fair eval 结果。
+
+> 任务定位更新：SEED-VIG 官方标签是 0-1 连续 PERCLOS，离散疲劳类别由 PERCLOS 阈值得到，并不是数据集自带的独立分类标签。正式论文中应把主任务表述为连续 PERCLOS/驾驶警觉度估计；最终训练损失应使用回归损失，分类指标只由预测 PERCLOS 阈值化后计算。本文档中旧的 `full`/分类辅助结果保留为探索记录，正式主表需要用 `loss_mode=regression` 重跑。
 
 ## 模态消融结果
 
@@ -319,7 +321,7 @@ Pearson:       0.6037 -> 0.6528
 
 `classification_regression` 能恢复较强的 PERCLOS 预测能力，Pearson 与 full 配置非常接近，但分类指标仍低于 full。这说明回归头主要增强连续疲劳程度建模，而 ordinal head 对三分类边界和轻/重疲劳的有序关系仍有正则化价值。
 
-综合结果，`full` 在 Accuracy、Macro-F1、Balanced Accuracy、RMSE 和 Pearson 上整体最优，是当前主模型最合理的任务头配置。论文中可以将其表述为：分类头负责最终离散疲劳等级，序数头显式建模疲劳等级的有序结构，回归头保留 PERCLOS 连续标签信息，三者共同提升模型对疲劳程度的判别与估计能力。
+综合结果，`full` 在 Accuracy、Macro-F1、Balanced Accuracy、RMSE 和 Pearson 上整体最优，是当前主模型最合理的统一多任务配置。论文中应表述为：PERCLOS 回归是主任务，分类头和序数头是由同一 PERCLOS 阈值派生的辅助监督与阈值化评估输出。分类头提供离散等级边界约束，序数头提供疲劳等级的有序约束，回归头直接学习连续警觉度；三者不是独立标签来源的“互补任务”，而是多粒度利用同源 PERCLOS 监督。
 
 ## 结构消融结果
 
@@ -330,7 +332,7 @@ Pearson:       0.6037 -> 0.6528
 - 模态：EEG + EOG
 - 时间窗口：`T=8`
 - 数据划分：within-experiment 5-fold session split
-- 任务头：`full`，即三分类 + 序数分类 + PERCLOS 回归
+- 任务头：`full`，即以 PERCLOS 回归为主，联合 PERCLOS 阈值化三分类与序数辅助头
 - Full model：`temporal_layers=1`
 - w/o Temporal Transformer：`temporal_layers=0`，保留连续窗口输入和位置编码，但不进行窗口间 self-attention 建模，直接使用最后一个窗口的融合表示做预测
 
@@ -606,6 +608,58 @@ conda run -n torch python experiments\train_original_hmstenet.py --data-root ..\
 
 三分类结论：严格 train/val/test 后，Ours 的分类精度低于 Random Forest，但连续 PERCLOS 回归明显更好。这说明当前模型优势主要在“连续疲劳程度估计”，不是纯离散分类；如果论文主打三分类准确率，现阶段说服力不足。
 
+#### 三分类主模型收束更新
+
+以下结果均使用严格 `train -> val -> test` 流程，`val_loss` 选择 best checkpoint，`test` 只在最后评估一次。
+
+| 配置 | 运行目录前缀 | Accuracy (%) | Macro-F1 (%) | Balanced Acc (%) | MAE | RMSE | Pearson |
+|---|---|---:|---:|---:|---:|---:|---:|
+| weighted-sum + 1-layer Transformer | `runs/paper_full_model_f` | 72.44 +/- 4.59 | 73.10 +/- 3.42 | 72.96 +/- 2.46 | 0.1109 +/- 0.0104 | 0.1457 +/- 0.0143 | 0.8339 +/- 0.0575 |
+| concat + 1-layer Transformer | `runs/paper_concat_fusion_f` | **76.95 +/- 4.30** | **77.64 +/- 3.79** | **78.32 +/- 3.52** | 0.1030 +/- 0.0152 | **0.1382 +/- 0.0213** | **0.8497 +/- 0.0577** |
+| concat + 2-layer Transformer | `runs/paper_concat_temporal_l2_f` | 74.40 +/- 5.94 | 75.49 +/- 5.39 | 76.38 +/- 4.82 | 0.1095 +/- 0.0146 | 0.1446 +/- 0.0196 | 0.8378 +/- 0.0476 |
+| concat + 4-layer Transformer | `runs/paper_concat_temporal_l4_f` | 76.48 +/- 4.99 | 77.05 +/- 4.78 | 78.17 +/- 4.17 | 0.1062 +/- 0.0143 | 0.1401 +/- 0.0183 | 0.8449 +/- 0.0473 |
+| weighted-sum + delta_gate | `runs/paper_delta_gate_f` | 75.72 +/- 4.74 | 76.10 +/- 4.61 | 76.40 +/- 4.17 | **0.1022 +/- 0.0131** | 0.1393 +/- 0.0166 | 0.8491 +/- 0.0461 |
+| concat + delta_gate | `runs/paper_concat_delta_gate_f` | 74.24 +/- 7.53 | 74.63 +/- 7.03 | 75.30 +/- 6.35 | 0.1117 +/- 0.0186 | 0.1517 +/- 0.0264 | 0.8090 +/- 0.0839 |
+
+主模型收束为 `concat + 1-layer Transformer`。原因是：
+
+```text
+1. concat 融合明显优于原 weighted-sum 融合；
+2. Transformer 层数从 1 增加到 2/4 没有带来稳定收益；
+3. delta_gate 单独表现接近，但与 concat 叠加后下降；
+4. 因此当前最稳配置是 concat fusion + shallow temporal Transformer。
+```
+
+#### 纯回归主模型结果
+
+SEED-VIG 官方标签是连续 PERCLOS，因此又补跑了 `concat + 1-layer Transformer + loss_mode=regression`。该配置训练时只优化 PERCLOS 回归损失；三分类指标由预测 PERCLOS 按同一阈值规则离散化后计算，不使用分类头输出。
+
+运行目录前缀：`runs/paper_concat_regression_clean_f`
+
+| 配置 | Accuracy (%) | Macro-F1 (%) | Balanced Acc (%) | MAE | RMSE | Pearson |
+|---|---:|---:|---:|---:|---:|---:|
+| concat + 1-layer Transformer + regression-only | 74.80 +/- 6.68 | 75.91 +/- 5.94 | 76.46 +/- 5.36 | **0.0996 +/- 0.0149** | **0.1346 +/- 0.0174** | **0.8639 +/- 0.0468** |
+
+各 fold 结果：
+
+```text
+Accuracy: 0.646036, 0.757289, 0.792327, 0.706394, 0.838107
+Macro-F1: 0.677878, 0.762538, 0.788430, 0.716308, 0.850592
+RMSE:     0.156520, 0.141310, 0.139902, 0.131252, 0.103809
+Pearson:  0.796416, 0.880820, 0.860062, 0.843091, 0.939029
+```
+
+与 full multitask 的 `concat + 1-layer Transformer` 相比：
+
+```text
+Accuracy: 76.95% -> 74.80%  (-2.15)
+Macro-F1: 77.64% -> 75.91%  (-1.73)
+RMSE:     0.1382 -> 0.1346  (better)
+Pearson:  0.8497 -> 0.8639  (better)
+```
+
+因此，如果论文定位为连续 PERCLOS/警觉度估计，纯回归版本更适合作为最终主模型。分类指标略低可以接受，因为它们只是预测 PERCLOS 的阈值化评估，不是训练目标。
+
 #### 二分类结果
 
 | Model | Accuracy (%) | Macro-F1 (%) | Balanced Acc (%) | Kappa | MAE | RMSE | Pearson |
@@ -665,6 +719,69 @@ Random Forest 的 Accuracy 不低，但 Macro-F1 和 class 0 recall 明显较弱
 HMS-TENet 类结构更擅长跨被试二分类；
 Ours 更擅长连续 PERCLOS 疲劳程度估计；
 SEED-VIG 原始标签是连续 PERCLOS，因此回归指标应作为核心评价之一。
+```
+
+## Three-Class Group-Subject Concat Ablation
+
+### 实验设置
+
+这一组使用最终主模型配置 `concat + 1-layer Transformer`，在严格 `group_subject` 三分类设置下比较 EEG-only、EOG-only 和 EEG+EOG。
+
+```text
+任务：primary PERCLOS regression + threshold-based three-class/ordinal auxiliary outputs
+划分：group_subject
+选择模型：val_loss
+融合：concat
+时间模块：1-layer Temporal Transformer
+测试：test subject fold 只在最后评估一次
+```
+
+### 汇总结果
+
+| 模态 | 运行目录前缀 | Accuracy (%) | Macro-F1 (%) | Balanced Acc (%) | MAE | RMSE | Pearson |
+|---|---|---:|---:|---:|---:|---:|---:|
+| EEG + EOG | `runs/paper_concat_group_subject_f` | 49.12 +/- 9.64 | 46.59 +/- 10.06 | 50.70 +/- 9.46 | 0.2014 +/- 0.0554 | 0.2563 +/- 0.0611 | **0.5746 +/- 0.1978** |
+| EEG only | `runs/paper_concat_group_subject_eeg_f` | 49.63 +/- 10.71 | 46.29 +/- 11.48 | 50.79 +/- 9.30 | 0.2059 +/- 0.0502 | 0.2737 +/- 0.0456 | 0.5339 +/- 0.1642 |
+| EOG only | `runs/paper_concat_group_subject_eog_f` | **52.81 +/- 7.10** | **49.55 +/- 6.26** | **53.51 +/- 4.40** | **0.1946 +/- 0.0431** | **0.2532 +/- 0.0491** | 0.4938 +/- 0.1662 |
+
+### 结果分析
+
+跨被试阈值化三分类评估下，EOG-only 的分类指标略高于 EEG+EOG，但 EEG+EOG 的 Pearson 最高。这说明 EOG 对跨被试离散疲劳类别边界有帮助，而 EEG+EOG 融合更利于连续 PERCLOS 趋势估计。该结果也进一步说明论文不应只围绕 classification accuracy 展开，而应把连续 PERCLOS/警觉度估计作为核心叙事，分类结果作为阈值化评估与辅助输出。
+
+## 论文实验章节收束建议
+
+正式论文实验章节建议按以下顺序组织：
+
+```text
+1. Experimental protocol
+   - SEED-VIG EEG/EOG/PERCLOS
+   - primary task: continuous PERCLOS/vigilance estimation
+   - three-class and ordinal labels derived from PERCLOS thresholds
+   - train/val/test split, val_loss model selection, final test evaluation
+
+2. Overall comparison
+   - Random Forest / repaired HMS-TENet / proposed framework
+   - 强调 proposed framework 的优势是连续 PERCLOS/警觉度估计，分类是阈值化评估，不是纯分类榨分
+
+3. Modality analysis
+   - EEG-only / EOG-only / EEG+EOG
+   - 回答 EOG 是否只是重建 PERCLOS，以及 EEG 是否仍有贡献
+
+4. Fusion and temporal ablations
+   - weighted-sum vs concat
+   - temporal_layers = 1 / 2 / 4
+   - Transformer vs delta_gate
+
+5. Cross-subject generalization
+   - group_subject 下性能明显下降
+   - 说明 subject shift 是主要挑战
+   - repaired HMS-TENet 分类更强，但 proposed framework 的连续估计更有优势
+
+6. Discussion
+   - PERCLOS 与 EOG 天然相关
+   - 分类标签与回归标签同源
+   - 短序列下 1-layer Transformer 足够，深层不稳定
+   - 跨被试泛化仍需 subject-invariant 方法
 ```
 
 ## Paper-Style Intra-Subject 复现实验

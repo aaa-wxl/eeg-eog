@@ -41,6 +41,16 @@ def make_ablation_specs():
             "prefix": "paper_no_modality_dropout",
             "args": {"eog_dropout": 0.0},
         },
+        "concat_fusion": {
+            "runner": "ours",
+            "prefix": "paper_concat_fusion",
+            "args": {"fusion_mode": "concat"},
+        },
+        "concat_regression": {
+            "runner": "ours",
+            "prefix": "paper_concat_regression",
+            "args": {"fusion_mode": "concat", "loss_mode": "regression"},
+        },
         "no_ordinal_head": {
             "runner": "ours",
             "prefix": "paper_no_ordinal_head",
@@ -106,6 +116,7 @@ def build_command(spec, args, fold):
             "attention_heads": args.attention_heads,
             "temporal_layers": 1,
             "temporal_model": "transformer",
+            "fusion_mode": args.fusion_mode,
             "eog_dropout": args.eog_dropout,
             "learning_rate": args.learning_rate,
             "seed": args.seed,
@@ -196,6 +207,7 @@ def main():
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--embedding-dim", type=int, default=64)
     parser.add_argument("--attention-heads", type=int, default=4)
+    parser.add_argument("--fusion-mode", choices=("weighted_sum", "concat"), default="weighted_sum")
     parser.add_argument("--eog-dropout", type=float, default=0.2)
     parser.add_argument("--pearson-loss-weight", type=float, default=0.1)
     parser.add_argument("--learning-rate", type=float, default=1e-3)

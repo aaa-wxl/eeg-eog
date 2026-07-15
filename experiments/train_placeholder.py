@@ -19,8 +19,14 @@ from model.data_processing import (
     SeedVIGFeatureSequenceDataset,
     SyntheticSeedVIGSequenceDataset,
     label_mode_num_classes,
+    perclos_to_class,
 )
-from model.flexible_network import EEG_ENCODER_CHOICES, TEMPORAL_MODEL_CHOICES, ExtensibleHMSTENet
+from model.flexible_network import (
+    EEG_ENCODER_CHOICES,
+    FUSION_MODE_CHOICES,
+    TEMPORAL_MODEL_CHOICES,
+    ExtensibleHMSTENet,
+)
 from model.training_utils import (
     LOSS_MODE_WEIGHTS,
     apply_auxiliary_modality_dropout,
@@ -204,6 +210,7 @@ def _evaluate(
     max_batches=None,
     metric_prefix="test",
     num_classes=None,
+    label_mode="three_class",
 ):
     was_training = model.training
     model.eval()
@@ -239,13 +246,22 @@ def _evaluate(
             for name, value in components.items():
                 totals[name] += float(value.cpu())
 
-            class_predictions.append(outputs["class_logits"].argmax(dim=1).detach().cpu())
-            class_targets.append(batch["targets"]["class"].long().detach().cpu())
-
             perclos_target = batch["targets"]["perclos"].float()
             if perclos_target.ndim > 1:
                 perclos_target = perclos_target[:, -1]
-            perclos_predictions.append(outputs["perclos"].squeeze(-1).detach().cpu())
+            perclos_prediction = outputs["perclos"].squeeze(-1)
+
+            if loss_mode == "regression":
+                class_prediction = perclos_to_class(
+                    perclos_prediction.detach().cpu(),
+                    label_mode=label_mode,
+                )
+            else:
+                class_prediction = outputs["class_logits"].argmax(dim=1).detach().cpu()
+            class_predictions.append(class_prediction)
+            class_targets.append(batch["targets"]["class"].long().detach().cpu())
+
+            perclos_predictions.append(perclos_prediction.detach().cpu())
             perclos_targets.append(perclos_target.detach().cpu())
 
             steps += 1
@@ -318,6 +334,7 @@ def _run_training_loop(
     pearson_weight=0.0,
     eeg_encoder="mlp",
     temporal_model="transformer",
+    fusion_mode="weighted_sum",
     label_mode="three_class",
     num_classes=3,
 ):
@@ -349,6 +366,7 @@ def _run_training_loop(
         attention_heads=attention_heads,
         eeg_encoder=eeg_encoder,
         temporal_model=temporal_model,
+        fusion_mode=fusion_mode,
         num_classes=num_classes,
     ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
@@ -412,6 +430,7 @@ def _run_training_loop(
                 max_batches=eval_max_batches,
                 metric_prefix="val",
                 num_classes=num_classes,
+                label_mode=label_mode,
             )
 
         monitor_name = "val_loss" if validation_metrics else "loss"
@@ -455,6 +474,7 @@ def _run_training_loop(
         )
         row["temporal_model"] = temporal_model
         row["eeg_encoder"] = eeg_encoder
+        row["fusion_mode"] = fusion_mode
         row["label_mode"] = label_mode
         row["num_classes"] = num_classes
         if improved:
@@ -513,6 +533,7 @@ def _run_training_loop(
                     max_batches=eval_max_batches,
                     metric_prefix="val",
                     num_classes=num_classes,
+                    label_mode=label_mode,
                 )
             )
         if test_loader is not None:
@@ -527,6 +548,7 @@ def _run_training_loop(
                     max_batches=eval_max_batches,
                     metric_prefix="test",
                     num_classes=num_classes,
+                    label_mode=label_mode,
                 )
             )
         best_epoch = int(checkpoint["epoch"])
@@ -550,6 +572,7 @@ def _run_training_loop(
             ),
             "temporal_model": temporal_model,
             "eeg_encoder": eeg_encoder,
+            "fusion_mode": fusion_mode,
             "label_mode": label_mode,
             "num_classes": num_classes,
             "selection_metric": "val_loss" if validation_loader is not None else "loss",
@@ -583,6 +606,7 @@ def run_placeholder_training(
     pearson_weight=0.0,
     eeg_encoder="mlp",
     temporal_model="transformer",
+    fusion_mode="weighted_sum",
     label_mode="three_class",
 ):
     num_classes = label_mode_num_classes(label_mode)
@@ -617,6 +641,7 @@ def run_placeholder_training(
         pearson_weight=pearson_weight,
         eeg_encoder=eeg_encoder,
         temporal_model=temporal_model,
+        fusion_mode=fusion_mode,
         label_mode=label_mode,
         num_classes=num_classes,
     )
@@ -656,6 +681,7 @@ def run_training(
     pearson_weight=0.0,
     eeg_encoder="mlp",
     temporal_model="transformer",
+    fusion_mode="weighted_sum",
     label_mode="three_class",
 ):
     enabled_modalities = parse_modalities(enabled_modalities)
@@ -741,6 +767,7 @@ def run_training(
         pearson_weight=pearson_weight,
         eeg_encoder=eeg_encoder,
         temporal_model=temporal_model,
+        fusion_mode=fusion_mode,
         label_mode=label_mode,
         num_classes=num_classes,
     )
@@ -780,6 +807,7 @@ def main():
     parser.add_argument("--pearson-loss-weight", type=float, default=0.0)
     parser.add_argument("--eeg-encoder", choices=EEG_ENCODER_CHOICES, default="mlp")
     parser.add_argument("--temporal-model", choices=TEMPORAL_MODEL_CHOICES, default="transformer")
+    parser.add_argument("--fusion-mode", choices=FUSION_MODE_CHOICES, default="weighted_sum")
     parser.add_argument("--label-mode", choices=LABEL_MODE_CHOICES, default="three_class")
     parser.add_argument("--run-dir", default=None)
     parser.add_argument("--tensorboard", action="store_true")
@@ -817,6 +845,7 @@ def main():
         pearson_weight=args.pearson_loss_weight,
         eeg_encoder=args.eeg_encoder,
         temporal_model=args.temporal_model,
+        fusion_mode=args.fusion_mode,
         label_mode=args.label_mode,
         run_dir=args.run_dir,
         tensorboard=args.tensorboard,

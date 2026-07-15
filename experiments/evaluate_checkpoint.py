@@ -51,6 +51,14 @@ def _infer_temporal_model(state_dict, checkpoint_metrics):
     return "transformer"
 
 
+def _infer_fusion_mode(state_dict, checkpoint_metrics):
+    if "fusion_mode" in checkpoint_metrics:
+        return str(checkpoint_metrics["fusion_mode"])
+    if any(name.startswith("concat_fusion.") for name in state_dict):
+        return "concat"
+    return "weighted_sum"
+
+
 def evaluate_checkpoint(
     run_dir,
     data_root=DEFAULT_SEED_VIG_ROOT,
@@ -88,6 +96,7 @@ def evaluate_checkpoint(
     enabled_modalities = parse_modalities(checkpoint_metrics.get("modalities", "eeg,eog"))
     temporal_layers = _count_temporal_layers(state_dict, checkpoint_metrics)
     temporal_model = _infer_temporal_model(state_dict, checkpoint_metrics)
+    fusion_mode = _infer_fusion_mode(state_dict, checkpoint_metrics)
     eeg_encoder = str(checkpoint_metrics.get("eeg_encoder", "mlp"))
     loss_mode = str(checkpoint_metrics.get("loss_mode", "full"))
     pearson_weight = float(checkpoint_metrics.get("pearson_loss_weight", 0.0))
@@ -99,6 +108,7 @@ def evaluate_checkpoint(
         attention_heads=attention_heads,
         eeg_encoder=eeg_encoder,
         temporal_model=temporal_model,
+        fusion_mode=fusion_mode,
         num_classes=num_classes,
     ).to(device)
     model.load_state_dict(state_dict)
@@ -140,6 +150,7 @@ def evaluate_checkpoint(
             max_batches=eval_max_batches,
             metric_prefix="val",
             num_classes=num_classes,
+            label_mode=label_mode,
         )
     )
     metrics.update(
@@ -153,6 +164,7 @@ def evaluate_checkpoint(
             max_batches=eval_max_batches,
             metric_prefix="test",
             num_classes=num_classes,
+            label_mode=label_mode,
         )
     )
     metrics.update(
@@ -164,6 +176,7 @@ def evaluate_checkpoint(
             "label_mode": label_mode,
             "num_classes": num_classes,
             "temporal_model": temporal_model,
+            "fusion_mode": fusion_mode,
             "pearson_loss_weight": pearson_weight,
             "fold": fold,
             "validation_fold": validation_dataset.validation_fold,

@@ -7,6 +7,7 @@ LOSS_MODE_WEIGHTS = {
     "classification_ordinal": (1.0, 0.5, 0.0),
     "classification_regression": (1.0, 0.0, 0.5),
     "ordinal_regression": (0.0, 0.5, 0.5),
+    "regression": (0.0, 0.0, 1.0),
     "full": (1.0, 0.5, 0.5),
 }
 
@@ -72,7 +73,7 @@ def multitask_loss(
     pearson_weight=0.0,
     loss_mode="full",
 ):
-    """Combine three-class, ordinal, and PERCLOS regression objectives."""
+    """Combine optional threshold-derived heads with PERCLOS regression."""
     if pearson_weight < 0.0:
         raise ValueError("pearson_weight must be non-negative")
     default_classification, default_ordinal, default_regression = resolve_loss_weights(loss_mode)
