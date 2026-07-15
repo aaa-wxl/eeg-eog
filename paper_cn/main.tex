@@ -24,37 +24,37 @@
 \maketitle
 
 \begin{abstract}
-驾驶警觉度会随时间连续变化，单纯将疲劳状态离散化为若干类别容易损失 PERCLOS 标签中的细粒度信息。针对这一问题，本文基于 SEED-VIG 数据集研究 EEG-EOG 多模态融合和短时序上下文建模对驾驶警觉度连续估计的影响。模型以官方预处理后的 EEG 频域特征和 EOG 特征为输入，分别编码后采用拼接融合，并使用一层 Temporal Transformer 建模连续时间窗口之间的依赖关系。训练目标仅优化连续 PERCLOS 回归，分类指标由预测 PERCLOS 按阈值离散化后计算。在 within-experiment 5-fold 设置下，纯回归主模型取得 0.0996 MAE、0.1346 RMSE 和 0.8639 Pearson，并在阈值化三分类评估中达到 74.80\% accuracy 和 75.91\% macro-F1。实验表明，拼接融合和浅层时序建模更适合短序列驾驶警觉度连续估计。
+驾驶警觉度是随时间连续变化的生理状态，将其直接离散化为少数类别容易损失 PERCLOS 标签中的细粒度信息。针对这一问题，本文基于 SEED-VIG 数据集研究 EEG-EOG 多模态融合与短时序 Transformer 对连续驾驶警觉度估计的作用。模型以官方预处理后的 EEG 频域特征和 EOG 特征为输入，采用模态编码、拼接融合和一层 Temporal Transformer 建模连续时间窗口之间的依赖关系。训练阶段仅优化连续 PERCLOS 回归损失，分类指标由预测 PERCLOS 按阈值离散化后计算。在 within-experiment 5-fold 设置下，主模型取得 0.0996 MAE、0.1346 RMSE 和 0.8639 Pearson，优于 Random Forest 和 repaired HMS-TENet 在连续估计指标上的结果。消融实验表明，EEG 是主要有效模态，EOG 可提供辅助信息；一层 Transformer 已能在 $T=8$ 的短序列中获得稳定结果，更深层数未带来稳定收益。
 \end{abstract}
 
 \noindent\textbf{关键词：}驾驶警觉度；EEG；EOG；PERCLOS；多模态融合；Temporal Transformer
 
 \section{Introduction}
 
-驾驶疲劳和警觉度下降是交通安全中的重要风险因素。与普通图像或语音识别任务不同，驾驶警觉度不是天然离散的状态，而是随时间缓慢变化的连续生理过程。PERCLOS 通过眼睑闭合比例刻画警觉状态，常被用于驾驶疲劳分析和警觉度估计\cite{Dinges_1998}。然而，许多方法为了便于分类评估，会将 PERCLOS 按阈值划分为清醒、疲劳和困倦等离散类别。这种做法便于报告 accuracy 和 F1，但会丢失阈值附近样本的连续程度信息。
+驾驶疲劳和警觉度下降是交通安全中的重要风险因素。与图像分类等任务不同，驾驶警觉度不是天然离散状态，而是随时间缓慢变化的连续过程。PERCLOS 通过眼睑闭合比例刻画警觉状态，常被用于驾驶疲劳分析和警觉度估计\cite{Dinges_1998}。如果仅将 PERCLOS 按阈值划分为清醒、疲劳和困倦等类别，虽然便于报告 accuracy 和 F1，却会损失阈值附近样本的连续程度信息。
 
-SEED-VIG 数据集提供 EEG、前额 EOG 和 PERCLOS 标签，为研究多模态警觉度估计提供了公开基准\cite{Zheng_2017}。EEG 能反映脑电节律变化，EOG 与眼动和闭眼行为直接相关。二者结合有潜力同时覆盖神经活动和眼部行为信息，但也带来一个必须正面处理的问题：EOG 与 PERCLOS 存在天然相关性，若只报告离散分类结果，模型可能被质疑为近似重建 PERCLOS 阈值。因此，本文将任务定位为连续 PERCLOS/驾驶警觉度估计，并将三分类结果作为预测 PERCLOS 的阈值化评估，而不是独立训练任务。
+SEED-VIG 数据集提供 EEG、前额 EOG 和 PERCLOS 标签，为研究多模态驾驶警觉度估计提供了公开基准\cite{Zheng_2017}。EEG 反映脑电节律变化，EOG 与眼动和闭眼行为相关。二者结合有潜力同时利用神经活动和眼部行为信息，但也带来一个需要正面说明的问题：EOG 与 PERCLOS 存在天然相关性，若只报告离散分类结果，模型可能被质疑为近似重建 PERCLOS 阈值。因此，本文将任务定位为连续 PERCLOS/驾驶警觉度估计，并将三分类结果作为预测 PERCLOS 的阈值化评估。
 
-本文的主要工作包括：
+本文主要工作包括：
 \begin{enumerate}
-  \item 构建一个 EEG-EOG 融合的短时序 Transformer 框架，使用官方预处理特征而非原始 EEG 波形作为输入。
-  \item 系统比较加权求和与拼接融合、一层与多层 Temporal Transformer、以及 EEG-only/EOG-only/EEG+EOG 的差异。
-  \item 将 PERCLOS 回归作为唯一训练目标，将三分类指标作为预测 PERCLOS 的阈值化评估，避免把同源阈值标签误写成独立分类监督。
+  \item 构建 EEG-EOG 短时序 Transformer 框架，使用 SEED-VIG 官方预处理特征而非原始 EEG 波形作为输入。
+  \item 系统比较 EEG-only、EOG-only、EEG+EOG，以及加权求和与拼接融合，分析 EOG 是否只是重建 PERCLOS。
+  \item 以连续 PERCLOS 回归为唯一训练目标，比较无时序编码、一层、两层和四层 Temporal Transformer 在短序列输入下的效果。
 \end{enumerate}
 
-本文不将模型包装为全新大型网络，而将重点放在可复现实证分析上：在 SEED-VIG 场景下，EEG-EOG 融合、短时序建模和连续监督究竟是否有助于驾驶警觉度估计。
+本文不将模型包装为全新大型网络，而将重点放在可复现实证分析上：在 SEED-VIG 场景下，EEG-EOG 融合和短时序建模是否有助于连续驾驶警觉度估计。
 
 \section{Related Work}
 
-基于生理信号的驾驶疲劳识别通常使用 EEG、EOG、ECG 或多模态信号。SEED-VIG 通过 EEG、前额 EOG 和 PERCLOS 标签建立了公开驾驶警觉度估计基准\cite{Zheng_2017}，其标签具有连续属性，适合同时评价分类与回归性能。
+基于生理信号的驾驶疲劳识别通常使用 EEG、EOG、ECG 或多模态信号。SEED-VIG 通过 EEG、前额 EOG 和 PERCLOS 标签建立公开驾驶警觉度估计基准\cite{Zheng_2017}，其标签具有连续属性，适合评价 PERCLOS 回归和阈值化状态识别。
 
-EEG 深度学习方法中，EEGNet 使用紧凑卷积结构对 EEG 信号进行空间和频域特征抽取，在脑机接口任务中表现出较好的参数效率\cite{Lawhern_2018}。HMS-TENet 进一步面向驾驶警觉度估计设计了层次多尺度和拓扑增强结构，并融合 EEG 与 EOG 信息\cite{Tang_2024}。这些工作说明，针对 EEG/EOG 结构特征设计轻量网络是有效方向。
+EEG 深度学习方法中，EEGNet 使用紧凑卷积结构对 EEG 信号进行空间和频域特征抽取，在脑机接口任务中具有较好的参数效率\cite{Lawhern_2018}。HMS-TENet 面向驾驶警觉度估计设计层次多尺度和拓扑增强结构，并融合 EEG 与 EOG 信息\cite{Tang_2024}。这些工作说明，针对 EEG/EOG 结构特征设计轻量网络是有效方向。
 
-Transformer 通过 self-attention 建模序列内部依赖\cite{Vaswani_2017}。在本文场景中，输入序列长度仅为 $T=8$ 个时间窗口，因此一层 self-attention 已能让任意时间窗口直接访问全部上下文。继续增加层数主要增加非线性变换能力，而不是扩大感受野，这也意味着深层 Transformer 更容易带来过拟合风险。
+Transformer 通过 self-attention 建模序列内部依赖\cite{Vaswani_2017}。在本文场景中，输入序列长度仅为 $T=8$ 个时间窗口，因此一层 self-attention 已能让任意窗口直接访问全部上下文。继续增加层数主要增加非线性变换能力，而不是扩大感受野，这也意味着深层 Transformer 更容易带来参数增加和过拟合风险。
 
 \section{Dataset Description}
 
-本文使用 SEED-VIG 官方特征数据。数据加载器读取 EEG\_Feature\_2Hz、Forehead\_EEG、EOG\_Feature 和 perclos\_labels。每个样本由连续 $T=8$ 个时间窗口组成，其中 EEG 表示为 $[T,21,25]$，包含 21 个 EEG/前额通道和 25 个频率 bin；EOG 表示为 $[T,36]$；PERCLOS 为连续标签。
+本文使用 SEED-VIG 官方特征数据。数据加载器读取 \texttt{EEG\_Feature\_2Hz}、\texttt{Forehead\_EEG}、\texttt{EOG\_Feature} 和 \texttt{perclos\_labels}。每个样本由连续 $T=8$ 个时间窗口组成，其中 EEG 表示为 $[T,21,25]$，包含 21 个 EEG/前额通道和 25 个频率 bin；EOG 表示为 $[T,36]$；PERCLOS 为 $[0,1]$ 范围内的连续标签。
 
 三分类标签由 PERCLOS 阈值派生：
 \begin{equation}
@@ -65,11 +65,11 @@ y =
 2, & p > 0.70,
 \end{cases}
 \end{equation}
-其中 $p$ 表示最后一个时间窗口的 PERCLOS 值。序数标签采用累计编码，用于表示等级之间的有序关系。需要强调的是，分类标签、序数标签和回归标签均来自 PERCLOS，因此本文不将三者解释为独立监督源。
+其中 $p$ 表示最后一个时间窗口的 PERCLOS 值。需要强调的是，分类标签来自 PERCLOS 阈值化，并不是独立于回归标签的监督源。
 
 \subsection{Validation Methodology}
 
-实验采用严格 train/validation/test 流程。模型选择和 early stopping 基于 validation loss，test set 仅在训练结束后评估一次，以避免 test leakage。within-experiment 设置使用 5-fold session split，用于评估同一实验协议下的模型差异；group-subject 设置按被试划分训练和测试，用于评估跨被试泛化能力。
+实验采用 train/validation/test 流程。模型选择和 early stopping 基于 validation loss，test set 仅在训练结束后评估一次，以减少 test leakage 风险。within-experiment 设置使用 5-fold session split，用于评估同一实验协议下的模型差异；group-subject 设置按被试划分训练和测试，用于评估跨被试泛化能力。
 
 评价指标包括 MAE、RMSE、Pearson 相关系数，以及由预测 PERCLOS 阈值化得到的 Accuracy、Macro-F1、Balanced Accuracy 和 Cohen's Kappa。由于本文主任务是连续 PERCLOS/警觉度估计，MAE、RMSE 和 Pearson 是核心指标，分类指标仅用于阈值化状态评估。
 
@@ -77,23 +77,26 @@ y =
 
 \subsection{EEG-EOG Temporal Transformer on SEED-VIG Dataset}
 
-模型由四部分组成：模态编码器、模态融合层、短时序编码器和多任务输出头。EEG 编码器将 $[T,21,25]$ 的频域特征映射到 $[T,D]$ 表示，EOG 编码器将 $[T,36]$ 映射到相同维度。当前主模型使用 $D=128$、$T=8$ 和 4 个 attention heads。
+模型由模态编码器、模态融合层、短时序编码器和 PERCLOS 输出头组成。EEG 编码器首先对 $[T,21,25]$ 的官方频域特征进行 LayerNorm，然后展平每个时间窗口并通过两层线性映射得到 $[T,D]$ 表示。EOG 编码器对 $[T,36]$ 特征进行 LayerNorm 和线性映射，得到相同维度的 $[T,D]$ 表示。本文主实验使用 $D=64$ 和 4 个 attention heads。
 
-模态融合比较了两种方式。第一种是自适应加权求和，即对 EEG/EOG 表示分别计算 softmax 权重后求和。第二种是拼接融合：
+主模型采用拼接融合：
 \begin{equation}
 h_t = W_f [h_t^{eeg}; h_t^{eog}] + b_f,
 \end{equation}
-其中 $[;]$ 表示特征拼接。实验表明，拼接融合更好地保留了模态独立信息，因此被选为主模型。
-
-融合后的序列加入位置编码，并输入一层 Temporal Transformer：
+其中 $[;]$ 表示特征拼接。对照实验还比较了自适应加权求和，即对 EEG/EOG 表示分别计算 softmax 权重后求和。融合后的序列加入位置编码，并输入 Temporal Transformer：
 \begin{equation}
 Z = \mathrm{Transformer}(H + P).
 \end{equation}
-最终使用最后一个时间窗口的表示 $z_T$ 进行预测，输出三类 logits、序数 logits 和 PERCLOS 回归值。
+最终使用最后一个时间窗口的表示 $z_T$ 预测连续 PERCLOS：
+\begin{equation}
+\hat{p}=\sigma(W_o z_T + b_o).
+\end{equation}
+
+本文主模型不使用 CNN。原因是输入不是原始 EEG 波形，而是 SEED-VIG 官方预处理后的通道-频率特征；在该设置下，线性编码器足以作为轻量统一实验框架。代码中保留 CNN EEG encoder 作为可选探索，但不纳入本文主结果。
 
 \subsection{Model Reduction}
 
-由于输入序列只有 8 个时间窗口，模型缩减的核心不是删除必要信息，而是避免过深时序编码器带来的冗余参数。本文保留一层 Temporal Transformer 作为主模型，并将 2 层、4 层和无 Transformer 作为消融对照。参数量统计如表\ref{tab:params}所示。
+由于输入序列只有 8 个时间窗口，模型缩减的核心不是删除必要信息，而是避免过深时序编码器带来的冗余参数。本文保留一层 Temporal Transformer 作为主模型，并将无时序编码、2 层和 4 层 Transformer 作为消融对照。参数量统计如表\ref{tab:params}所示。
 
 \begin{table}[t]
 \centering
@@ -103,25 +106,24 @@ Z = \mathrm{Transformer}(H + P).
 \toprule
 配置 & 参数量 \\
 \midrule
-concat，无时序编码 & 141,162 \\
-delta gate，一层 & 224,874 \\
-weighted-sum，一层 Transformer & 306,538 \\
-concat，一层 Transformer & 339,434 \\
-concat，两层 Transformer & 537,706 \\
-concat，四层 Transformer & 934,250 \\
+concat，无时序编码 & 54,762 \\
+weighted-sum，一层 Transformer & 96,490 \\
+concat，一层 Transformer & 104,746 \\
+concat，两层 Transformer & 154,730 \\
+concat，四层 Transformer & 254,698 \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 训练损失只作用于连续 PERCLOS 回归：
 \begin{equation}
-\mathcal{L}= \mathcal{L}_{reg} + \lambda_p \mathcal{L}_{pearson}.
+\mathcal{L}= \mathrm{SmoothL1}(\hat{p},p).
 \end{equation}
-其中 $\mathcal{L}_{reg}$ 是 Smooth L1 回归损失，$\mathcal{L}_{pearson}=1-\rho(\hat{p},p)$ 用于鼓励预测曲线与真实 PERCLOS 保持相关性。分类结果不参与训练，仅由 $\hat{p}$ 按 PERCLOS 阈值离散化后计算。
+分类 logits 和序数 logits 在最终主线中不参与损失计算。分类结果仅由 $\hat{p}$ 按 PERCLOS 阈值离散化后计算。
 
 \subsection{Embedded Implementation}
 
-本文尚未完成真实嵌入式硬件部署，因此不报告实测功耗。实现层面，模型仅使用线性层、LayerNorm、GELU、softmax 和标准 Transformer encoder，均可由常见深度学习推理框架支持。考虑到主模型参数量约 0.34M，且序列长度固定为 8，推理计算规模较小，后续可在边缘 GPU、ARM CPU 或 NPU 平台上进一步评估延迟和能耗。本文将嵌入式实现作为工程可行性讨论，而不作为主要实验结论。
+本文尚未完成真实嵌入式硬件部署，因此不报告实测功耗。实现层面，主模型仅使用线性层、LayerNorm、GELU、softmax 和标准 Transformer encoder，均可由常见深度学习推理框架支持。主模型参数量约 0.105M，且序列长度固定为 8，推理计算规模较小。后续若面向车载或可穿戴平台部署，应补充 batch size 为 1 的端到端推理延迟、平均功耗、峰值内存占用和长时间运行稳定性。
 
 \section{Results}
 
@@ -136,52 +138,54 @@ concat，四层 Transformer & 934,250 \\
 \resizebox{\textwidth}{!}{%
 \begin{tabular}{l c c c c c}
 \toprule
-模型 & Accuracy(\%) & Macro-F1(\%) & Balanced Acc(\%) & RMSE & Pearson \\
+模型 & Accuracy(\%) & Macro-F1(\%) & MAE & RMSE & Pearson \\
 \midrule
-Random Forest\cite{Breiman_2001} & \textbf{77.49$\pm$8.77} & \textbf{78.20$\pm$7.57} & 77.91$\pm$6.91 & 0.2030$\pm$0.0205 & 0.7963$\pm$0.0931 \\
-Repaired HMS-TENet\cite{Tang_2024} & 66.37$\pm$3.04 & 65.08$\pm$3.47 & 66.59$\pm$2.91 & 0.3097$\pm$0.0184 & 0.5706$\pm$0.0535 \\
-本文模型 & 74.80$\pm$6.68 & 75.91$\pm$5.94 & 76.46$\pm$5.36 & \textbf{0.1346$\pm$0.0174} & \textbf{0.8639$\pm$0.0468} \\
+Random Forest\cite{Breiman_2001} & \textbf{77.49$\pm$8.77} & \textbf{78.20$\pm$7.57} & 0.1561$\pm$0.0251 & 0.2030$\pm$0.0205 & 0.7963$\pm$0.0931 \\
+Repaired HMS-TENet\cite{Tang_2024} & 66.37$\pm$3.04 & 65.08$\pm$3.47 & 0.2292$\pm$0.0207 & 0.3097$\pm$0.0184 & 0.5706$\pm$0.0535 \\
+本文模型 & 74.80$\pm$6.68 & 75.91$\pm$5.94 & \textbf{0.0996$\pm$0.0149} & \textbf{0.1346$\pm$0.0174} & \textbf{0.8639$\pm$0.0468} \\
 \bottomrule
 \end{tabular}
 }
 \end{table*}
 
-跨被试设置下，本文模型的三分类 accuracy 为 49.12\%，低于 repaired HMS-TENet 的 61.68\%。但本文模型 Pearson 为 0.5746，高于 repaired HMS-TENet 的 0.5123。这一结果说明跨被试分类仍然困难，本文不能将跨被试分类作为主要卖点；更稳妥的结论是，EEG-EOG 融合在连续趋势估计上仍保留一定优势。
+在 group-subject 设置下，本文模型 accuracy 为 52.81\%$\pm$13.03\%，MAE 为 0.1933$\pm$0.0429，RMSE 为 0.2564$\pm$0.0428，Pearson 为 0.5849$\pm$0.1591。相较 within-experiment，跨被试结果明显下降，说明 subject shift 仍是 SEED-VIG 驾驶警觉度估计中的主要挑战。
 
 \subsection{Model Reduction Results}
 
-表\ref{tab:ablation}展示融合方式和时序层数的消融结果。拼接融合明显优于加权求和。将 Temporal Transformer 从一层增加到两层或四层并未带来稳定收益，其中四层模型虽然接近一层模型，但参数量约为一层模型的 2.75 倍。无时序编码模型和 concat+delta gate 均弱于主模型。
+表\ref{tab:ablation}展示融合方式、模态输入和时序层数的纯回归消融结果。所有配置均使用 \texttt{loss\_mode=regression}，分类指标均由预测 PERCLOS 阈值化得到。
 
 \begin{table*}[t]
 \centering
-\caption{融合方式与时序结构消融结果}
+\caption{纯回归主线消融结果}
 \label{tab:ablation}
 \resizebox{\textwidth}{!}{%
-\begin{tabular}{l c c c c c}
+\begin{tabular}{l c c c c c c}
 \toprule
-配置 & Accuracy(\%) & Macro-F1(\%) & Balanced Acc(\%) & RMSE & Pearson \\
+配置 & 参数量 & Accuracy(\%) & Macro-F1(\%) & MAE & RMSE & Pearson \\
 \midrule
-weighted-sum + 1-layer Transformer & 72.44$\pm$4.59 & 73.10$\pm$3.42 & 72.96$\pm$2.46 & 0.1457$\pm$0.0143 & 0.8339$\pm$0.0575 \\
-concat + 1-layer Transformer & \textbf{76.95$\pm$4.30} & \textbf{77.64$\pm$3.79} & \textbf{78.32$\pm$3.52} & 0.1382$\pm$0.0213 & 0.8497$\pm$0.0577 \\
-concat + 1-layer Transformer, regression-only & 74.80$\pm$6.68 & 75.91$\pm$5.94 & 76.46$\pm$5.36 & \textbf{0.1346$\pm$0.0174} & \textbf{0.8639$\pm$0.0468} \\
-concat + 2-layer Transformer & 74.40$\pm$5.94 & 75.49$\pm$5.39 & 76.38$\pm$4.82 & 0.1446$\pm$0.0196 & 0.8378$\pm$0.0476 \\
-concat + 4-layer Transformer & 76.48$\pm$4.99 & 77.05$\pm$4.78 & 78.17$\pm$4.17 & 0.1401$\pm$0.0183 & 0.8449$\pm$0.0473 \\
-weighted-sum + delta gate & 75.72$\pm$4.74 & 76.10$\pm$4.61 & 76.40$\pm$4.17 & 0.1393$\pm$0.0166 & 0.8491$\pm$0.0461 \\
-concat + delta gate & 74.24$\pm$7.53 & 74.63$\pm$7.03 & 75.30$\pm$6.35 & 0.1517$\pm$0.0264 & 0.8090$\pm$0.0839 \\
+weighted-sum + 1-layer Transformer & 96,490 & 75.26$\pm$5.38 & 76.07$\pm$4.57 & \textbf{0.0978$\pm$0.0109} & 0.1356$\pm$0.0140 & 0.8577$\pm$0.0428 \\
+concat + no temporal encoder & 54,762 & 73.24$\pm$7.91 & 74.22$\pm$7.05 & 0.1018$\pm$0.0197 & 0.1377$\pm$0.0237 & 0.8510$\pm$0.0603 \\
+concat + 1-layer Transformer & 104,746 & 74.80$\pm$6.68 & 75.91$\pm$5.94 & 0.0996$\pm$0.0149 & 0.1346$\pm$0.0174 & \textbf{0.8639$\pm$0.0468} \\
+concat + 2-layer Transformer & 154,730 & \textbf{76.78$\pm$6.34} & 77.33$\pm$5.87 & 0.0966$\pm$0.0181 & \textbf{0.1344$\pm$0.0250} & 0.8572$\pm$0.0519 \\
+concat + 4-layer Transformer & 254,698 & 76.20$\pm$7.03 & 77.03$\pm$6.10 & 0.0973$\pm$0.0188 & 0.1354$\pm$0.0254 & 0.8571$\pm$0.0566 \\
+EEG-only + 1-layer Transformer & -- & \textbf{76.90$\pm$6.43} & \textbf{77.44$\pm$5.86} & 0.0995$\pm$0.0176 & 0.1386$\pm$0.0252 & 0.8462$\pm$0.0720 \\
+EOG-only + 1-layer Transformer & -- & 56.18$\pm$9.66 & 50.74$\pm$11.05 & 0.1723$\pm$0.0254 & 0.2266$\pm$0.0314 & 0.5204$\pm$0.1477 \\
 \bottomrule
 \end{tabular}
 }
 \end{table*}
 
-这一结果支持浅层时序建模策略：在 $T=8$ 的短序列输入下，一层 self-attention 已能覆盖全部时间窗口，增加层数主要增加参数和过拟合风险，而不是提供更长时间感受野。
+结果显示，EEG-only 已经较强，EOG-only 明显较弱，说明模型并不是单纯依赖 EOG 重建 PERCLOS。EEG+EOG 融合相对 EEG-only 在 RMSE 和 Pearson 上更好，说明 EOG 更适合作为辅助模态。weighted-sum 的 MAE 略低，但 concat 在 Pearson 上更好，且更保留模态独立表示，因此本文采用 concat 作为主模型。
+
+时序层数方面，无时序编码器的 Pearson 为 0.8510，低于一层 Transformer 的 0.8639。2 层和 4 层模型在 accuracy 或 RMSE 上有小幅波动，但 Pearson 未超过一层模型，且参数量明显增加。考虑到 $T=8$ 时一层 self-attention 已覆盖全部时间窗口，本文选择一层 Temporal Transformer 作为更稳的主模型。
 
 \subsection{Runtime and Energy Results}
 
-由于尚未在目标嵌入式平台上实测，本文不报告真实延迟和能耗数值。当前可确认的是，主模型参数量为 339,434，显著低于 concat 四层 Transformer 的 934,250。若后续面向车载或可穿戴平台部署，应补充以下测试：固定 batch size 为 1 的端到端推理延迟、平均功耗、峰值内存占用和长时间运行稳定性。现阶段结果只能说明模型规模具备进一步部署评估的可能性，不能替代硬件实测。
+本文未在目标嵌入式平台上实测，因此不报告真实延迟和能耗。当前可确认的是，主模型参数量为 104,746，明显低于 4 层 Transformer 的 254,698。现阶段结果只能说明模型规模具备进一步部署评估的可能性，不能替代硬件实测。后续工作应在固定硬件上补充推理延迟、能耗和内存占用测试。
 
 \section{Conclusion}
 
-本文围绕 SEED-VIG 驾驶警觉度估计任务，研究了 EEG-EOG 融合和短时序 Transformer 的作用。实验表明，concat 融合相比加权求和更能保留模态信息；在 $T=8$ 的短序列设置下，一层 Temporal Transformer 已能获得较稳结果，继续加深模型收益有限。由于 SEED-VIG 官方标签是连续 PERCLOS，最终论文应采用纯回归损失，并将分类结果作为预测 PERCLOS 的阈值化评估。当前主要局限在于跨被试泛化偏低，且尚未完成硬件延迟和能耗实测。后续工作应重点研究 subject-invariant 表示学习、阈值敏感性分析和真实嵌入式部署评估。
+本文围绕 SEED-VIG 驾驶警觉度估计任务，研究了 EEG-EOG 融合和短时序 Transformer 的作用。实验表明，连续 PERCLOS 回归比将任务包装为独立分类更符合数据集标签属性；EEG 是主要有效模态，EOG 可作为辅助信息改善连续趋势估计；在 $T=8$ 的短序列设置下，一层 Temporal Transformer 已能取得稳定结果，继续加深模型收益有限。当前主要局限在于跨被试泛化偏低，且尚未完成真实硬件延迟和能耗测试。后续工作应重点研究 subject-invariant 表示学习、阈值敏感性分析和嵌入式部署评估。
 
 \printbibliography[title={References}]
 
